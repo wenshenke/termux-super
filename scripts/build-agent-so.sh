@@ -66,7 +66,10 @@ is_stub() {
   [ -f "$lib" ] || return 0
   # A real implementation has at least one line that is not a doc/line
   # comment, shebang, or blank line.
-  if grep -vE '^\s*(//|//!|///|#!|\s*$)' "$lib" | grep -q .; then
+  # Avoid `grep ... | grep -q` under `set -o pipefail`: an early SIGPIPE on the
+  # upstream grep would flip the pipeline status and misclassify a real
+  # implementation as a stub.
+  if grep -vE '^\s*(//|//!|///|#!|\s*$)' "$lib" >/dev/null 2>&1; then
     return 1
   fi
   return 0

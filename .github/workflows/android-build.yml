@@ -38,6 +38,7 @@ on:
       - 'gradle/**'
       - 'gradlew'
       - 'gradlew.bat'
+      - 'scripts/**'
       - 'build.gradle'
       - 'settings.gradle'
       - '.github/workflows/android-build.yml'
