@@ -62,6 +62,109 @@ pub enum OpenPanel {
     ToolPanel,
     TreePanel,
     Menu,
+    /// Provider / model configuration panel (first-run card or `/settings`).
+    Settings,
+    /// Installed skills list and detail panel (`/skills`).
+    Skills,
+}
+
+/// Provider API protocol selected on the setup card / settings panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ProviderApi {
+    /// OpenAI Chat Completions protocol.
+    #[default]
+    OpenAiChat,
+    /// OpenAI Responses protocol.
+    OpenAiResponses,
+    /// Anthropic Messages protocol.
+    Anthropic,
+}
+
+impl ProviderApi {
+    /// Protocol wire value reported to the host.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderApi::OpenAiChat => "openai-chat",
+            ProviderApi::OpenAiResponses => "openai-responses",
+            ProviderApi::Anthropic => "anthropic",
+        }
+    }
+
+    /// Default provider identifier derived from the protocol.
+    pub fn provider_name(self) -> &'static str {
+        match self {
+            ProviderApi::OpenAiChat | ProviderApi::OpenAiResponses => "openai",
+            ProviderApi::Anthropic => "anthropic",
+        }
+    }
+
+    /// Official default base URL when the field is left blank.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            ProviderApi::OpenAiChat | ProviderApi::OpenAiResponses => "https://api.openai.com/v1",
+            ProviderApi::Anthropic => "https://api.anthropic.com",
+        }
+    }
+
+    /// Parse a wire protocol value; unknown values report `None`.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "openai-chat" => Some(ProviderApi::OpenAiChat),
+            "openai-responses" => Some(ProviderApi::OpenAiResponses),
+            "anthropic" => Some(ProviderApi::Anthropic),
+            _ => None,
+        }
+    }
+
+    /// Selectable protocol capsules, in display order.
+    pub fn options() -> [(Self, &'static str); 3] {
+        [
+            (ProviderApi::OpenAiChat, "OpenAI Chat"),
+            (ProviderApi::OpenAiResponses, "OpenAI Responses"),
+            (ProviderApi::Anthropic, "Anthropic"),
+        ]
+    }
+}
+
+/// Focusable field inside the provider setup / settings form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SetupField {
+    #[default]
+    BaseUrl,
+    ApiKey,
+    ModelId,
+}
+
+/// One installed skill listed by the skills panel.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SkillListItem {
+    /// Skill name (unique identifier).
+    pub name: String,
+    /// Short one-line description shown under the name.
+    pub description: String,
+}
+
+/// Persisted provider summary reported by the host for the settings panel.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SettingsSummary {
+    /// Current provider identifier.
+    pub provider: String,
+    /// Current default model id.
+    pub model_id: String,
+    /// Persisted base URL (empty when the host uses the protocol default).
+    pub base_url: String,
+    /// Whether a persisted API key exists; the key itself never crosses to UI.
+    pub has_api_key: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct ProviderSetupForm {
+    api: ProviderApi,
+    base_url: TextEditorState,
+    api_key: TextEditorState,
+    model_id: TextEditorState,
+    focused: SetupField,
+    error: Option<String>,
 }
 
 /// A prompt raised by an extension through `ui_request_input`.
@@ -111,6 +214,18 @@ pub struct AgentPage {
     scroll: ScrollableState,
     streaming: bool,
     now_ms: u64,
+
+    // First-run setup card and settings form.
+    setup_required: bool,
+    setup_form: ProviderSetupForm,
+    settings_summary: SettingsSummary,
+
+    // Skills panel.
+    skill_list: Vec<SkillListItem>,
+    skill_content: Option<(String, String)>,
+    skill_loading: Option<String>,
+    skill_detail: Option<String>,
+
     /// Hit regions registered during the last frame (cleared each draw).
     hits: Vec<HitRegion<AgentHit>>,
 }
@@ -174,6 +289,13 @@ impl AgentPage {
             scroll: ScrollableState::default(),
             streaming: false,
             now_ms: 0,
+            setup_required: false,
+            setup_form: ProviderSetupForm::default(),
+            settings_summary: SettingsSummary::default(),
+            skill_list: Vec::new(),
+            skill_content: None,
+            skill_loading: None,
+            skill_detail: None,
             hits: Vec::new(),
         }
     }
@@ -559,6 +681,262 @@ impl AgentPage {
         self.tool_list = tools;
     }
 
+    // ---- First-run setup card and settings form ---------------------------------
+
+    /// Mark whether the host has no usable model configuration yet. While true,
+    /// the agent surface shows the provider setup card instead of the main
+    /// conversation input.
+    pub fn set_setup_required(&mut self, required: bool) {
+        self.setup_required = required;
+        if required {
+            self.focus_first_empty_field();
+        }
+    }
+
+    /// Whether the first-run setup card is showing.
+    pub fn setup_required(&self) -> bool {
+        self.setup_required
+    }
+
+    /// Feed the persisted provider summary shown on the settings panel.
+    pub fn set_settings_summary(
+        &mut self,
+        provider: String,
+        model_id: String,
+        base_url: String,
+        has_api_key: bool,
+    ) {
+        self.settings_summary = SettingsSummary {
+            provider,
+            model_id,
+            base_url,
+            has_api_key,
+        };
+        self.setup_form.api = if self.settings_summary.provider == "anthropic" {
+            ProviderApi::Anthropic
+        } else {
+            ProviderApi::OpenAiChat
+        };
+        let now = self.now_ms;
+        self.setup_form
+            .base_url
+            .set_text(self.settings_summary.base_url.clone(), now);
+        self.setup_form
+            .model_id
+            .set_text(self.settings_summary.model_id.clone(), now);
+        self.setup_form.api_key = TextEditorState::new();
+        self.setup_form.error = None;
+    }
+
+    /// Persisted provider summary accessor for the settings panel painter.
+    pub fn settings_summary(&self) -> &SettingsSummary {
+        &self.settings_summary
+    }
+
+    /// Whether the provider setup form currently owns the active keyboard.
+    pub fn setup_form_active(&self) -> bool {
+        self.setup_required || self.panel == OpenPanel::Settings
+    }
+
+    /// Protocol currently selected on the form.
+    pub fn setup_api(&self) -> ProviderApi {
+        self.setup_form.api
+    }
+
+    /// Switch the selected protocol; keeps the typed fields intact.
+    pub fn set_setup_api(&mut self, api: ProviderApi) {
+        self.setup_form.api = api;
+        self.setup_form.error = None;
+    }
+
+    /// Focus a form field, moving the IME target away from the main input.
+    pub fn focus_setup_field(&mut self, field: SetupField) {
+        self.setup_form.focused = field;
+    }
+
+    /// Currently focused form field.
+    pub fn focused_field(&self) -> SetupField {
+        self.setup_form.focused
+    }
+
+    /// Borrow the editor backing the focused form field, if the form owns the
+    /// keyboard. Returns `None` when the main input editor should be used.
+    pub fn active_editor(&mut self) -> Option<&mut TextEditorState> {
+        if !self.setup_form_active() {
+            return None;
+        }
+        match self.setup_form.focused {
+            SetupField::BaseUrl => Some(&mut self.setup_form.base_url),
+            SetupField::ApiKey => Some(&mut self.setup_form.api_key),
+            SetupField::ModelId => Some(&mut self.setup_form.model_id),
+        }
+    }
+
+    /// Read-only view of the focused form editor, if the form owns the keyboard.
+    pub fn active_editor_text(&self) -> Option<&TextEditorState> {
+        if !self.setup_form_active() {
+            return None;
+        }
+        match self.setup_form.focused {
+            SetupField::BaseUrl => Some(&self.setup_form.base_url),
+            SetupField::ApiKey => Some(&self.setup_form.api_key),
+            SetupField::ModelId => Some(&self.setup_form.model_id),
+        }
+    }
+
+    /// Raw accessor for a specific form field (tests / host facade).
+    pub fn setup_field(&self, field: SetupField) -> &TextEditorState {
+        match field {
+            SetupField::BaseUrl => &self.setup_form.base_url,
+            SetupField::ApiKey => &self.setup_form.api_key,
+            SetupField::ModelId => &self.setup_form.model_id,
+        }
+    }
+
+    /// Current inline validation error shown under the form, if any.
+    pub fn setup_error(&self) -> Option<&str> {
+        self.setup_form.error.as_deref()
+    }
+
+    /// Submit the form: validate, default the base URL, and build the host
+    /// action. On success the setup card / panel closes and the main input
+    /// regains focus. Returns `None` when validation fails (error displayed
+    /// inline, no outbound action).
+    ///
+    /// The API key may be left blank only when a key is already persisted
+    /// ([`SettingsSummary::has_api_key`]); the emitted action then carries an
+    /// empty `api_key`, which the host treats as "keep the stored key".
+    pub fn submit_provider_setup(&mut self) -> Option<UiAction> {
+        let base_url = self.setup_form.base_url.text().trim().to_string();
+        let api_key = self.setup_form.api_key.text().trim().to_string();
+        let model_id = self.setup_form.model_id.text().trim().to_string();
+        let api = self.setup_form.api;
+
+        let key_required = api_key.is_empty() && !self.settings_summary.has_api_key;
+        if key_required || model_id.is_empty() {
+            self.setup_form.error = Some("API Key 与模型名不能为空".to_string());
+            return None;
+        }
+        let base_url = if base_url.is_empty() {
+            api.default_base_url().to_string()
+        } else {
+            base_url
+        };
+        let action = UiAction::SaveProviderSetup {
+            name: api.provider_name().to_string(),
+            api: api.as_str().to_string(),
+            base_url,
+            api_key,
+            model_id,
+        };
+        self.setup_required = false;
+        self.close_panel();
+        self.setup_form.error = None;
+        Some(action)
+    }
+
+    /// Dismiss the setup card / panel without saving.
+    pub fn dismiss_setup(&mut self) {
+        self.setup_required = false;
+        self.close_panel();
+    }
+
+    /// Pick the first empty field as the focused one (base URL preferred).
+    fn focus_first_empty_field(&mut self) {
+        let empty = [
+            (
+                SetupField::BaseUrl,
+                self.setup_form.base_url.text().is_empty(),
+            ),
+            (
+                SetupField::ApiKey,
+                self.setup_form.api_key.text().is_empty(),
+            ),
+            (
+                SetupField::ModelId,
+                self.setup_form.model_id.text().is_empty(),
+            ),
+        ];
+        self.setup_form.focused = empty
+            .into_iter()
+            .find(|(_, is_empty)| *is_empty)
+            .map(|(field, _)| field)
+            .unwrap_or(SetupField::BaseUrl);
+    }
+
+    // ---- Skills panel ------------------------------------------------------------
+
+    /// Replace the installed skill list (host feed).
+    pub fn set_skill_list(&mut self, skills: Vec<SkillListItem>) {
+        self.skill_list = skills;
+        self.skill_content = None;
+        self.skill_loading = None;
+        self.skill_detail = None;
+    }
+
+    /// Feed a skill's full text back after a `RequestSkillContent` round trip.
+    pub fn set_skill_content(&mut self, content: Option<(String, String)>) {
+        self.skill_loading = None;
+        self.skill_detail = content.as_ref().map(|(name, _)| name.clone());
+        self.skill_content = content;
+    }
+
+    /// Request the full text of the skill at `index`; marks it loading.
+    pub fn request_skill(&mut self, index: usize) -> Option<UiAction> {
+        let skill = self.skill_list.get(index)?;
+        self.skill_loading = Some(skill.name.clone());
+        self.skill_detail = None;
+        Some(UiAction::RequestSkillContent {
+            name: skill.name.clone(),
+        })
+    }
+
+    /// Name whose full text is currently shown, if the detail view is open.
+    pub fn skill_detail(&self) -> Option<&str> {
+        self.skill_detail.as_deref()
+    }
+
+    /// Leave the skill detail view, returning to the skill list.
+    pub fn leave_skill_detail(&mut self) {
+        self.skill_detail = None;
+    }
+
+    /// Loading skill name, if the host fetch is in flight.
+    pub fn skill_loading(&self) -> Option<&str> {
+        self.skill_loading.as_deref()
+    }
+
+    /// Full skill content pair `(name, text)`, if available.
+    pub fn skill_content(&self) -> Option<&(String, String)> {
+        self.skill_content.as_ref()
+    }
+
+    /// Handle a system back press inside an overlay. Returns `true` when the
+    /// press was consumed (e.g. leaving a skill detail before closing the
+    /// panel); otherwise the panel should close as usual.
+    pub fn consume_back(&mut self) -> bool {
+        if self.panel == OpenPanel::Skills && self.skill_detail.is_some() {
+            self.skill_detail = None;
+            return true;
+        }
+        false
+    }
+
+    /// Open a panel by the runtime `uiAction` string. Unknown strings leave the
+    /// current panel untouched and report `false`.
+    pub fn open_panel_for_action(&mut self, action: &str) -> bool {
+        let panel = match action {
+            "open_model_panel" => OpenPanel::ModelPicker,
+            "open_tree_panel" => OpenPanel::TreePanel,
+            "open_tools_panel" => OpenPanel::ToolPanel,
+            "open_skills_panel" => OpenPanel::Skills,
+            "open_settings_panel" => OpenPanel::Settings,
+            _ => return false,
+        };
+        self.open_panel(panel);
+        true
+    }
+
     // ---- Accessors used by the view ----------------------------------------------
 
     pub fn session_name(&self) -> Option<&str> {
@@ -644,6 +1022,9 @@ impl AgentPage {
     }
     pub fn model_options(&self) -> &[ModelOption] {
         &self.model_options
+    }
+    pub fn skill_list(&self) -> &[SkillListItem] {
+        &self.skill_list
     }
     pub fn attachments(&self) -> &[AttachmentChip] {
         &self.attachments
@@ -1187,5 +1568,226 @@ mod tests {
         page.toggle_card("x1");
         let card = page.cards().get("x1").expect("card present");
         assert!(card.expanded);
+    }
+
+    #[test]
+    fn setup_card_focuses_first_empty_field_and_routes_ime() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        assert!(page.setup_required());
+        assert_eq!(page.focused_field(), SetupField::BaseUrl);
+
+        page.active_editor()
+            .unwrap()
+            .insert_text("https://x.test", 0);
+        assert_eq!(
+            page.setup_field(SetupField::BaseUrl).text(),
+            "https://x.test"
+        );
+
+        page.focus_setup_field(SetupField::ApiKey);
+        assert_eq!(page.focused_field(), SetupField::ApiKey);
+        page.active_editor().unwrap().insert_text("sk-secret", 0);
+        assert_eq!(page.setup_field(SetupField::ApiKey).text(), "sk-secret");
+        assert_eq!(
+            page.setup_field(SetupField::BaseUrl).text(),
+            "https://x.test"
+        );
+
+        page.focus_setup_field(SetupField::ModelId);
+        page.active_editor().unwrap().insert_text("model-x", 0);
+        // Deletion targets the focused field only.
+        page.active_editor()
+            .unwrap()
+            .delete_surrounding_text(2, 0, 0);
+        assert_eq!(page.setup_field(SetupField::ModelId).text(), "model");
+        assert_eq!(page.setup_field(SetupField::ApiKey).text(), "sk-secret");
+    }
+
+    #[test]
+    fn setup_validation_rejects_missing_key_or_model() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        // Nothing filled: both required fields empty.
+        assert!(page.submit_provider_setup().is_none());
+        assert!(page.setup_error().is_some());
+        assert!(page.setup_required());
+
+        page.active_editor().unwrap().insert_text("model-x", 0);
+        // Caret still on base URL; fill model id by switching field.
+        page.focus_setup_field(SetupField::ModelId);
+        page.active_editor().unwrap().insert_text("model-x", 0);
+        // API key still empty.
+        assert!(page.submit_provider_setup().is_none());
+        assert!(page.setup_error().is_some());
+    }
+
+    #[test]
+    fn setup_submit_builds_payload_and_defaults_base_url() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        page.set_setup_api(ProviderApi::Anthropic);
+        page.focus_setup_field(SetupField::ApiKey);
+        page.active_editor().unwrap().insert_text("sk-ant", 0);
+        page.focus_setup_field(SetupField::ModelId);
+        page.active_editor().unwrap().insert_text("claude-3", 0);
+
+        let Some(UiAction::SaveProviderSetup {
+            name,
+            api,
+            base_url,
+            api_key,
+            model_id,
+        }) = page.submit_provider_setup()
+        else {
+            panic!("expected SaveProviderSetup action");
+        };
+        assert_eq!(name, "anthropic");
+        assert_eq!(api, "anthropic");
+        assert_eq!(base_url, "https://api.anthropic.com");
+        assert_eq!(api_key, "sk-ant");
+        assert_eq!(model_id, "claude-3");
+        assert!(!page.setup_required());
+        assert_eq!(page.panel(), OpenPanel::None);
+        assert!(page.setup_error().is_none());
+    }
+
+    #[test]
+    fn openai_protocol_uses_openai_provider_and_default_url() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        page.set_setup_api(ProviderApi::OpenAiResponses);
+        page.focus_setup_field(SetupField::ApiKey);
+        page.active_editor().unwrap().insert_text("sk-oai", 0);
+        page.focus_setup_field(SetupField::ModelId);
+        page.active_editor().unwrap().insert_text("gpt-x", 0);
+        let Some(UiAction::SaveProviderSetup { name, base_url, .. }) = page.submit_provider_setup()
+        else {
+            panic!("expected SaveProviderSetup action");
+        };
+        assert_eq!(name, "openai");
+        assert_eq!(base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn dismiss_setup_closes_card_without_action() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        page.dismiss_setup();
+        assert!(!page.setup_required());
+        assert_eq!(page.panel(), OpenPanel::None);
+    }
+
+    #[test]
+    fn setup_required_false_routes_ime_back_to_main_input() {
+        let mut page = AgentPage::new();
+        page.set_setup_required(true);
+        assert!(page.active_editor().is_some());
+        page.set_setup_required(false);
+        assert!(page.active_editor().is_none());
+        page.input_mut().insert_text("主输入框", 0);
+        assert_eq!(page.input().text(), "主输入框");
+    }
+
+    #[test]
+    fn settings_panel_keeps_form_editor_active() {
+        let mut page = AgentPage::new();
+        page.open_panel(OpenPanel::Settings);
+        assert!(page.active_editor().is_some());
+        page.focus_setup_field(SetupField::ApiKey);
+        page.active_editor()
+            .unwrap()
+            .insert_text("sk-in-settings", 0);
+        assert_eq!(
+            page.setup_field(SetupField::ApiKey).text(),
+            "sk-in-settings"
+        );
+    }
+
+    #[test]
+    fn settings_summary_prefills_form_fields() {
+        let mut page = AgentPage::new();
+        page.set_settings_summary(
+            "openai".to_string(),
+            "gpt-4o".to_string(),
+            "https://x.test".to_string(),
+            true,
+        );
+        assert_eq!(
+            page.setup_field(SetupField::BaseUrl).text(),
+            "https://x.test"
+        );
+        assert_eq!(page.setup_field(SetupField::ModelId).text(), "gpt-4o");
+        assert!(page.setup_field(SetupField::ApiKey).text().is_empty());
+    }
+
+    #[test]
+    fn settings_submit_blank_key_keeps_saved_key() {
+        let mut page = AgentPage::new();
+        page.set_settings_summary(
+            "openai".to_string(),
+            "gpt-4o".to_string(),
+            "https://x.test".to_string(),
+            true,
+        );
+        page.open_panel(OpenPanel::Settings);
+        // Model id prefilled; the existing key is kept by leaving the field blank.
+        let Some(UiAction::SaveProviderSetup {
+            api_key, model_id, ..
+        }) = page.submit_provider_setup()
+        else {
+            panic!("expected SaveProviderSetup action");
+        };
+        assert_eq!(api_key, "");
+        assert_eq!(model_id, "gpt-4o");
+    }
+
+    #[test]
+    fn open_panel_for_action_maps_known_and_unknown_actions() {
+        let mut page = AgentPage::new();
+        assert!(page.open_panel_for_action("open_model_panel"));
+        assert_eq!(page.panel(), OpenPanel::ModelPicker);
+        assert!(page.open_panel_for_action("open_tree_panel"));
+        assert_eq!(page.panel(), OpenPanel::TreePanel);
+        assert!(page.open_panel_for_action("open_tools_panel"));
+        assert_eq!(page.panel(), OpenPanel::ToolPanel);
+        assert!(page.open_panel_for_action("open_skills_panel"));
+        assert_eq!(page.panel(), OpenPanel::Skills);
+        assert!(page.open_panel_for_action("open_settings_panel"));
+        assert_eq!(page.panel(), OpenPanel::Settings);
+        let panel_before = page.panel();
+        assert!(!page.open_panel_for_action("open_nothing_panel"));
+        assert_eq!(page.panel(), panel_before);
+    }
+
+    #[test]
+    fn skills_panel_requests_then_shows_content() {
+        let mut page = AgentPage::new();
+        page.set_skill_list(vec![
+            SkillListItem {
+                name: "git".to_string(),
+                description: "Git 操作技能".to_string(),
+            },
+            SkillListItem {
+                name: "browser".to_string(),
+                description: "网页浏览技能".to_string(),
+            },
+        ]);
+        let Some(UiAction::RequestSkillContent { name }) = page.request_skill(0) else {
+            panic!("expected RequestSkillContent action");
+        };
+        assert_eq!(name, "git");
+        assert_eq!(page.skill_loading(), Some("git"));
+        assert!(page.skill_detail().is_none());
+
+        page.set_skill_content(Some(("git".to_string(), "提交与分支操作".to_string())));
+        assert_eq!(page.skill_detail(), Some("git"));
+        let (_, text) = page.skill_content().expect("content present");
+        assert_eq!(text, "提交与分支操作");
+        assert!(page.skill_loading().is_none());
+
+        page.leave_skill_detail();
+        assert!(page.skill_detail().is_none());
+        assert!(page.skill_content().is_some());
     }
 }

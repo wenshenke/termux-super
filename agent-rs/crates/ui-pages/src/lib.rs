@@ -37,7 +37,10 @@ mod render;
 mod terminal;
 
 pub use action::{BrowserChromeAction, FilesOp, HapticKind, UiAction};
-pub use agent::{AgentPage, AttachmentChip, ModelOption, OpenPanel, PromptView, SendMode};
+pub use agent::{
+    AgentPage, AttachmentChip, ModelOption, OpenPanel, PromptView, ProviderApi, SendMode,
+    SettingsSummary, SetupField, SkillListItem,
+};
 pub use browser::{BarHit, BrowserBarPage, BrowserHit, BrowserPanelPage, BrowserTabView};
 pub use details::format_bytes;
 pub use files::{FileEntry, FileKind, FilesHit, FilesPage, Pane, QuickLink};
@@ -53,7 +56,10 @@ use agent_protocol::{AgentEvent, SessionSnapshot};
 use browser::view as browser_view;
 use files::view as files_view;
 use terminal::view as terminal_view;
-use ui_core::{Canvas, FontStore, Icon, Point, Rect, Size, Theme, UiPrefs, WrapMode};
+use ui_core::{
+    Canvas, FontStore, Icon, Point, Rect, Size, TextEditorState, Theme, ThemeMode, UiPrefs,
+    WrapMode,
+};
 
 /// Fullscreen browser top bar height (dp).
 pub const BROWSER_TOP_BAR_H: f32 = 46.0;
@@ -80,6 +86,9 @@ pub struct UiApp {
     last_applied_seq: u64,
     switcher_open: bool,
     last_size: Size,
+    last_panel: OpenPanel,
+    last_setup_required: bool,
+    theme_dirty: bool,
 }
 
 impl UiApp {
@@ -105,6 +114,9 @@ impl UiApp {
             last_applied_seq: 0,
             switcher_open: false,
             last_size: Size::new(1.0, 1.0),
+            last_panel: OpenPanel::None,
+            last_setup_required: false,
+            theme_dirty: false,
         }
     }
 
@@ -220,8 +232,18 @@ impl UiApp {
             native_rects.push(self.browser_webview_rect(dp_w, dp_h));
         }
 
-        let needs_redraw =
-            self.agent.is_running() || !self.agent.toasts().is_empty() || self.switcher_open;
+        let panel_changed = self.agent.panel() != self.last_panel;
+        self.last_panel = self.agent.panel();
+        let setup_changed = self.agent.setup_required() != self.last_setup_required;
+        self.last_setup_required = self.agent.setup_required();
+        let theme_dirty = self.theme_dirty;
+        self.theme_dirty = false;
+        let needs_redraw = self.agent.is_running()
+            || !self.agent.toasts().is_empty()
+            || self.switcher_open
+            || panel_changed
+            || setup_changed
+            || theme_dirty;
         RenderResult {
             canvas: &self.canvas,
             page_id,
@@ -279,6 +301,9 @@ impl UiApp {
                     self.switcher_open = false;
                     return Vec::new();
                 }
+                if self.agent.consume_back() {
+                    return Vec::new();
+                }
                 if self.agent.panel() != OpenPanel::None {
                     self.agent.close_panel();
                     return Vec::new();
@@ -305,57 +330,92 @@ impl UiApp {
 
     // ---- IME bridge (agent input editor) -------------------------------------
 
+    /// The editor the soft keyboard currently targets: the focused setup/settings
+    /// form field when the form owns the keyboard, otherwise the main input.
+    fn form_editor(&mut self) -> Option<&mut TextEditorState> {
+        self.agent.active_editor()
+    }
+
     /// IME: start or update the composing range.
     pub fn ime_set_composing(&mut self, text: &str, cursor_offset: usize) {
         let now = self.agent.now_ms();
-        self.agent
-            .input_mut()
-            .set_composing(text, cursor_offset, now);
+        match self.form_editor() {
+            Some(editor) => editor.set_composing(text, cursor_offset, now),
+            None => self
+                .agent
+                .input_mut()
+                .set_composing(text, cursor_offset, now),
+        }
     }
 
     /// IME: commit composing / replacement text.
     pub fn ime_commit(&mut self, text: &str) {
         let now = self.agent.now_ms();
-        self.agent.input_mut().commit_composing(text, now);
+        match self.form_editor() {
+            Some(editor) => editor.commit_composing(text, now),
+            None => self.agent.input_mut().commit_composing(text, now),
+        }
     }
 
     /// IME: finish composition without committing extra text.
     pub fn ime_finish_composing(&mut self) {
-        self.agent.input_mut().finish_composing();
+        match self.form_editor() {
+            Some(editor) => editor.finish_composing(),
+            None => self.agent.input_mut().finish_composing(),
+        }
     }
 
     /// IME: delete surrounding text by codepoint count.
     pub fn ime_delete_surrounding(&mut self, before: usize, after: usize) {
         let now = self.agent.now_ms();
-        self.agent
-            .input_mut()
-            .delete_surrounding_text(before, after, now);
+        match self.form_editor() {
+            Some(editor) => editor.delete_surrounding_text(before, after, now),
+            None => self
+                .agent
+                .input_mut()
+                .delete_surrounding_text(before, after, now),
+        }
     }
 
     /// IME: insert text at the caret.
     pub fn ime_insert(&mut self, text: &str) {
         let now = self.agent.now_ms();
-        self.agent.input_mut().insert_text(text, now);
+        match self.form_editor() {
+            Some(editor) => editor.insert_text(text, now),
+            None => self.agent.input_mut().insert_text(text, now),
+        }
     }
 
     /// IME: move the caret to a byte offset.
     pub fn ime_move_cursor(&mut self, index: usize) {
-        self.agent.input_mut().set_cursor(index);
+        match self.form_editor() {
+            Some(editor) => editor.set_cursor(index),
+            None => self.agent.input_mut().set_cursor(index),
+        }
     }
 
     /// Text before the caret (IME context).
     pub fn ime_text_before_cursor(&self) -> &str {
-        self.agent.input().text_before_cursor()
+        match self.agent.active_editor_text() {
+            Some(editor) => editor.text_before_cursor(),
+            None => self.agent.input().text_before_cursor(),
+        }
     }
 
     /// Text after the caret (IME context).
     pub fn ime_text_after_cursor(&self) -> &str {
-        self.agent.input().text_after_cursor()
+        match self.agent.active_editor_text() {
+            Some(editor) => editor.text_after_cursor(),
+            None => self.agent.input().text_after_cursor(),
+        }
     }
 
     /// Current editor text.
     pub fn ime_text(&self) -> &str {
-        self.agent.input().text()
+        match self.agent.active_editor_text() {
+            Some(editor) => editor.text(),
+            None => self.agent.input().text(),
+        }
     }
 
     // ---- Host-fed reference data ------------------------------------------------
@@ -413,6 +473,101 @@ impl UiApp {
         self.browser_bottom.set_navigable(can_back, can_forward);
     }
 
+    /// Mark whether a usable model configuration exists; while required the
+    /// agent surface shows the first-run provider setup card.
+    pub fn set_setup_required(&mut self, required: bool) {
+        self.agent.set_setup_required(required);
+    }
+
+    /// Feed the persisted provider summary for the settings panel.
+    pub fn set_settings_summary(
+        &mut self,
+        provider: String,
+        model: String,
+        base_url: String,
+        has_api_key: bool,
+    ) {
+        self.agent
+            .set_settings_summary(provider, model, base_url, has_api_key);
+    }
+
+    /// Replace the installed skill list shown by the skills panel.
+    pub fn set_skill_list(&mut self, skills: Vec<SkillListItem>) {
+        self.agent.set_skill_list(skills);
+    }
+
+    /// Feed a skill's full text back after a `RequestSkillContent` round trip.
+    pub fn set_skill_content(&mut self, content: Option<(String, String)>) {
+        self.agent.set_skill_content(content);
+    }
+
+    /// Open the panel named by a runtime `uiAction` string. Returns `false` for
+    /// unknown action names; the current panel stays open in that case.
+    pub fn open_panel_for_action(&mut self, action: &str) -> bool {
+        self.agent.open_panel_for_action(action)
+    }
+
+    // ---- Files facade accessors ---------------------------------------------------
+
+    /// Select every entry in the given pane.
+    pub fn files_select_all(&mut self, pane: usize) {
+        self.files.select_all_in_pane(pane);
+    }
+
+    /// Invert the selection in the given pane.
+    pub fn files_invert_selection(&mut self, pane: usize) {
+        self.files.invert_in_pane(pane);
+    }
+
+    /// Clear the selection in the given pane.
+    pub fn files_clear_selection(&mut self, pane: usize) {
+        self.files.clear_selection_in_pane(pane);
+    }
+
+    /// Enter / leave multi-select mode (clearing the selection on exit).
+    pub fn files_set_multi_select(&mut self, on: bool) {
+        self.files.set_multi_select(on);
+    }
+
+    /// Toggle single / dual pane mode.
+    pub fn files_toggle_dual_pane(&mut self) {
+        self.files.toggle_dual_pane();
+    }
+
+    /// Set the files filter text; `None` closes the search bar.
+    pub fn files_set_search(&mut self, text: Option<String>) {
+        self.files.set_search_opt(text);
+    }
+
+    // ---- Terminal facade accessors -----------------------------------------------
+
+    /// Switch the terminal chrome to the session at `index`; reports the active
+    /// session when the index was valid.
+    pub fn terminal_switch(&mut self, index: usize) -> Option<usize> {
+        self.terminal.switch(index)
+    }
+
+    // ---- Browser facade accessors ------------------------------------------------
+
+    /// Replace the address-bar draft on the overview panel.
+    pub fn browser_set_address(&mut self, text: String) {
+        self.browser_panel.set_address_text(text);
+    }
+
+    /// Report the browser service process state and resident memory.
+    pub fn browser_set_process_status(&mut self, alive: bool, memory_mb: Option<u64>) {
+        self.browser_panel.set_process_status(alive, memory_mb);
+    }
+
+    // ---- Preferences facade --------------------------------------------------------
+
+    /// Rebuild the resolved theme after a preference / system dark-mode change.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, system_is_dark: bool) {
+        self.prefs.theme_mode = mode;
+        self.theme = Theme::derive(mode, system_is_dark, &self.prefs);
+        self.theme_dirty = true;
+    }
+
     // ---- Accessors for tests / shell inspection ---------------------------------
 
     /// Access the agent page state.
@@ -423,6 +578,11 @@ impl UiApp {
     /// Access the files page state.
     pub fn files(&self) -> &FilesPage {
         &self.files
+    }
+
+    /// Access the browser overview panel state.
+    pub fn browser_panel(&self) -> &BrowserPanelPage {
+        &self.browser_panel
     }
 
     /// Whether the page layer wants another frame soon.
@@ -531,6 +691,23 @@ impl UiApp {
                 self.switcher_open = false;
                 out.push(UiAction::RequestPageSwitch(*page_id));
             }
+            AgentHit::SetupApi(api) => self.agent.set_setup_api(*api),
+            AgentHit::SetupFieldHit(field) => self.agent.focus_setup_field(*field),
+            AgentHit::SetupSave => {
+                if let Some(action) = self.agent.submit_provider_setup() {
+                    out.push(action);
+                }
+            }
+            AgentHit::SettingsClose => {
+                self.agent.dismiss_setup();
+                out.push(UiAction::ClosePanel);
+            }
+            AgentHit::SkillEntry(index) => {
+                if let Some(action) = self.agent.request_skill(*index) {
+                    out.push(action);
+                }
+            }
+            AgentHit::SkillDetailBack => self.agent.leave_skill_detail(),
         }
         out
     }

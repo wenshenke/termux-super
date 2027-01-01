@@ -246,7 +246,12 @@ impl FilesPage {
 
     /// Select all entries in the active pane.
     pub fn select_all(&mut self) {
-        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+        self.select_all_in_pane(self.active_pane);
+    }
+
+    /// Select all entries in the given pane.
+    pub fn select_all_in_pane(&mut self, pane: usize) {
+        let Some(pane) = self.panes.get_mut(pane) else {
             return;
         };
         pane.selected = (0..pane.entries.len()).collect();
@@ -255,12 +260,24 @@ impl FilesPage {
 
     /// Invert the selection in the active pane.
     pub fn invert_selection(&mut self) {
-        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+        self.invert_in_pane(self.active_pane);
+    }
+
+    /// Invert the selection in the given pane.
+    pub fn invert_in_pane(&mut self, pane: usize) {
+        let Some(pane) = self.panes.get_mut(pane) else {
             return;
         };
         pane.selected = (0..pane.entries.len())
             .filter(|i| !pane.selected.contains(i))
             .collect();
+    }
+
+    /// Clear the selection in the given pane.
+    pub fn clear_selection_in_pane(&mut self, pane: usize) {
+        if let Some(pane) = self.panes.get_mut(pane) {
+            pane.clear_selection();
+        }
     }
 
     /// Set a pane's scroll metrics and return its current offset (dp).
@@ -294,5 +311,10 @@ impl FilesPage {
     /// Update the active search filter text.
     pub fn set_search(&mut self, text: String) {
         self.search = Some(text);
+    }
+
+    /// Set the search filter text; `None` closes the search bar.
+    pub fn set_search_opt(&mut self, text: Option<String>) {
+        self.search = text;
     }
 }

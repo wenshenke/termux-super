@@ -5,7 +5,7 @@
 //! regions for taps, and emits haptic / navigation actions through the shared
 //! action list.
 
-use super::{AgentPage, OpenPanel};
+use super::{AgentPage, OpenPanel, ProviderApi, SetupField};
 use crate::action::UiAction;
 use crate::agent::messages::{
     user_attachments, user_plain_text, AssistantRow, CompactionRow, Row, SystemRow, UserRow,
@@ -73,6 +73,18 @@ pub enum AgentHit {
     CompactionToggle(String),
     /// Four-screen switcher entry for page id.
     SwitcherEntry(i32),
+    /// Select a provider protocol on the setup / settings form.
+    SetupApi(ProviderApi),
+    /// Focus a setup / settings form field.
+    SetupFieldHit(SetupField),
+    /// Submit the provider setup form.
+    SetupSave,
+    /// Close the settings panel.
+    SettingsClose,
+    /// Open a skill at index from the list.
+    SkillEntry(usize),
+    /// Leave the skill detail view back to the list.
+    SkillDetailBack,
 }
 
 /// Draw the full agent surface.
@@ -95,7 +107,9 @@ pub fn draw_page(page: &mut AgentPage, ctx: &mut Ctx, actions: &mut Vec<UiAction
     );
     draw_messages(page, ctx, message_rect, actions);
 
-    if page.rows.is_empty() && page.prompt().is_none() {
+    if page.setup_required() {
+        draw_setup_card(page, ctx, message_rect);
+    } else if page.rows.is_empty() && page.prompt().is_none() {
         draw_empty_state(ctx, message_rect);
     }
 
@@ -905,6 +919,230 @@ fn draw_empty_state(ctx: &mut Ctx, rect: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// First-run setup card and settings form
+// ---------------------------------------------------------------------------
+
+fn draw_setup_card(page: &mut AgentPage, ctx: &mut Ctx, rect: Rect) {
+    let card_w = (rect.width - ctx.spacing(4) * 2.0).min(360.0);
+    let x = rect.center().x - card_w / 2.0;
+    let mut cy = rect.y + ctx.spacing(3);
+
+    ctx.draw_text(
+        "连接模型",
+        x,
+        cy,
+        ctx.theme.colors.text_primary,
+        &ctx.title_style(),
+        card_w,
+        WrapMode::None,
+    );
+    cy += 34.0;
+    ctx.draw_text(
+        "填写协议与凭据，保存后即可开始对话",
+        x,
+        cy,
+        ctx.theme.colors.text_secondary,
+        &ctx.aux_style(),
+        card_w,
+        WrapMode::Word,
+    );
+    cy += 30.0;
+
+    cy = draw_provider_form(page, ctx, x, cy, card_w);
+
+    let btn = make_rect(x, cy, x + card_w, cy + 44.0);
+    ctx.fill_round(btn, ctx.theme.dims.radius_medium, ctx.theme.colors.accent);
+    let label = "保存并开始";
+    let size = ctx.measure(label, &ctx.aux_style(), card_w, WrapMode::None);
+    ctx.draw_text(
+        label,
+        btn.center().x - size.width / 2.0,
+        btn.center().y - ctx.aux_style().font_size / 2.0,
+        ctx.theme.colors.surface,
+        &ctx.aux_style(),
+        card_w,
+        WrapMode::None,
+    );
+    page.add_hit(btn, AgentHit::SetupSave);
+}
+
+/// Draw the shared provider protocol + credential form. Returns the new y.
+fn draw_provider_form(page: &mut AgentPage, ctx: &mut Ctx, x: f32, mut y: f32, row_w: f32) -> f32 {
+    let gap = ctx.spacing(1);
+    let cap_w = (row_w - gap * 2.0) / 3.0;
+    let mut cx = x;
+    for (api, label) in ProviderApi::options() {
+        let active = page.setup_api() == api;
+        let capsule = make_rect(cx, y, cx + cap_w, y + 36.0);
+        if active {
+            ctx.fill_round(
+                capsule,
+                ctx.theme.dims.radius_small,
+                ctx.theme.colors.accent_soft,
+            );
+            ctx.stroke_round(
+                capsule,
+                ctx.theme.dims.radius_small,
+                ctx.theme.colors.accent,
+                ctx.prefs.border_stroke_width_dp,
+            );
+        } else {
+            ctx.fill_round(
+                capsule,
+                ctx.theme.dims.radius_small,
+                ctx.theme.colors.surface_subtle,
+            );
+            ctx.stroke_round(
+                capsule,
+                ctx.theme.dims.radius_small,
+                ctx.theme.colors.hairline,
+                ctx.prefs.border_stroke_width_dp,
+            );
+        }
+        let label_size = ctx.measure(label, &ctx.tiny_style(), cap_w - 12.0, WrapMode::None);
+        ctx.draw_text(
+            label,
+            capsule.center().x - label_size.width / 2.0,
+            capsule.center().y - ctx.tiny_style().font_size / 2.0,
+            if active {
+                ctx.theme.colors.accent
+            } else {
+                ctx.theme.colors.text_secondary
+            },
+            &ctx.tiny_style(),
+            cap_w - 12.0,
+            WrapMode::None,
+        );
+        page.add_hit(capsule, AgentHit::SetupApi(api));
+        cx += cap_w + gap;
+    }
+    y += 36.0 + ctx.spacing(2);
+
+    y = draw_form_field(
+        page,
+        ctx,
+        SetupField::BaseUrl,
+        "Base URL",
+        "https://…",
+        x,
+        y,
+        row_w,
+        false,
+    );
+    let key_placeholder = if page.settings_summary().has_api_key {
+        "已保存，留空保留"
+    } else {
+        "sk-…"
+    };
+    y = draw_form_field(
+        page,
+        ctx,
+        SetupField::ApiKey,
+        "API Key",
+        key_placeholder,
+        x,
+        y,
+        row_w,
+        true,
+    );
+    y = draw_form_field(
+        page,
+        ctx,
+        SetupField::ModelId,
+        "模型名",
+        "如 deepseek-chat",
+        x,
+        y,
+        row_w,
+        false,
+    );
+
+    if let Some(error) = page.setup_error() {
+        let size = ctx.measure(error, &ctx.tiny_style(), row_w, WrapMode::Word);
+        ctx.draw_text(
+            error,
+            x,
+            y,
+            ctx.theme.colors.danger,
+            &ctx.tiny_style(),
+            row_w,
+            WrapMode::Word,
+        );
+        y += size.height + ctx.spacing(1);
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_form_field(
+    page: &mut AgentPage,
+    ctx: &mut Ctx,
+    field: SetupField,
+    label: &str,
+    placeholder: &str,
+    x: f32,
+    y: f32,
+    row_w: f32,
+    masked: bool,
+) -> f32 {
+    let editor = page.setup_field(field);
+    let focused = page.focused_field() == field;
+    let boxed = make_rect(x, y + 20.0, x + row_w, y + 20.0 + 44.0);
+
+    ctx.draw_text(
+        label,
+        x,
+        y,
+        ctx.theme.colors.text_secondary,
+        &ctx.tiny_style(),
+        row_w,
+        WrapMode::None,
+    );
+    ctx.fill_round(
+        boxed,
+        ctx.prefs.input_corner_radius_dp,
+        ctx.theme.colors.surface_subtle,
+    );
+    if focused {
+        ctx.stroke_round(
+            boxed,
+            ctx.prefs.input_corner_radius_dp,
+            ctx.theme.colors.accent,
+            ctx.prefs.border_stroke_width_dp,
+        );
+    } else {
+        ctx.stroke_round(
+            boxed,
+            ctx.prefs.input_corner_radius_dp,
+            ctx.theme.colors.hairline,
+            ctx.prefs.border_stroke_width_dp,
+        );
+    }
+
+    let (shown, color) = if editor.text().is_empty() {
+        (placeholder.to_string(), ctx.theme.colors.text_tertiary)
+    } else if masked {
+        (
+            "•".repeat(editor.text().chars().count()),
+            ctx.theme.colors.text_primary,
+        )
+    } else {
+        (editor.text().to_string(), ctx.theme.colors.text_primary)
+    };
+    ctx.draw_text(
+        &shown,
+        boxed.x + 14.0,
+        boxed.y + 13.0,
+        color,
+        &ctx.body_style(),
+        boxed.width - 28.0,
+        WrapMode::Word,
+    );
+    page.add_hit(boxed, AgentHit::SetupFieldHit(field));
+    boxed.bottom() + 12.0
+}
+
+// ---------------------------------------------------------------------------
 // Input area
 // ---------------------------------------------------------------------------
 
@@ -1301,6 +1539,126 @@ fn draw_panel(page: &mut AgentPage, ctx: &mut Ctx, actions: &mut Vec<UiAction>) 
                 Some(AgentHit::RetryContinue),
                 page,
             );
+        }
+        OpenPanel::Settings => {
+            panel_title(ctx, "模型设置", x, &mut y, row_w);
+            let summary = page.settings_summary();
+            let current = format!("当前：{} / {}", summary.provider, summary.model_id);
+            panel_row(ctx, &current, "", x, y, row_w, None, page);
+            y += 48.0;
+            y = draw_provider_form(page, ctx, x, y, row_w);
+
+            let save = make_rect(x, y, x + row_w, y + 44.0);
+            ctx.fill_round(save, ctx.theme.dims.radius_medium, ctx.theme.colors.accent);
+            let save_label = "保存并开始";
+            let save_size = ctx.measure(save_label, &ctx.aux_style(), row_w, WrapMode::None);
+            ctx.draw_text(
+                save_label,
+                save.center().x - save_size.width / 2.0,
+                save.center().y - ctx.aux_style().font_size / 2.0,
+                ctx.theme.colors.surface,
+                &ctx.aux_style(),
+                row_w,
+                WrapMode::None,
+            );
+            page.add_hit(save, AgentHit::SetupSave);
+            y += 56.0;
+
+            let close = make_rect(x, y, x + row_w, y + 40.0);
+            let close_label = "关闭";
+            let close_size = ctx.measure(close_label, &ctx.aux_style(), row_w, WrapMode::None);
+            ctx.draw_text(
+                close_label,
+                close.center().x - close_size.width / 2.0,
+                close.center().y - ctx.aux_style().font_size / 2.0,
+                ctx.theme.colors.text_secondary,
+                &ctx.aux_style(),
+                row_w,
+                WrapMode::None,
+            );
+            page.add_hit(close, AgentHit::SettingsClose);
+        }
+        OpenPanel::Skills => {
+            panel_title(ctx, "技能", x, &mut y, row_w);
+            if let Some(detail) = page.skill_detail().map(str::to_string) {
+                let back = make_rect(x, y, x + row_w, y + 36.0);
+                let back_icon = make_rect(
+                    back.x,
+                    back.center().y - 10.0,
+                    back.x + 20.0,
+                    back.center().y + 10.0,
+                );
+                ctx.icon(Icon::Back, back_icon, ctx.theme.colors.text_secondary);
+                ctx.draw_text(
+                    &detail,
+                    back.x + 28.0,
+                    back.center().y - ctx.aux_style().font_size / 2.0,
+                    ctx.theme.colors.text_primary,
+                    &ctx.aux_style(),
+                    row_w - 28.0,
+                    WrapMode::None,
+                );
+                page.add_hit(back, AgentHit::SkillDetailBack);
+                y += 40.0;
+
+                let body = make_rect(x, y, x + row_w, sheet.bottom() - 16.0);
+                ctx.push_clip(body);
+                match page.skill_content() {
+                    Some((_, text)) => {
+                        ctx.draw_text(
+                            text,
+                            body.x + 4.0,
+                            body.y,
+                            ctx.theme.colors.text_primary,
+                            &ctx.aux_style(),
+                            body.width - 8.0,
+                            WrapMode::Word,
+                        );
+                    }
+                    None if page.skill_loading().is_some() => {
+                        ctx.draw_text(
+                            "加载中…",
+                            body.x + 4.0,
+                            body.y,
+                            ctx.theme.colors.text_tertiary,
+                            &ctx.aux_style(),
+                            body.width - 8.0,
+                            WrapMode::Word,
+                        );
+                    }
+                    None => {
+                        ctx.draw_text(
+                            "暂无内容",
+                            body.x + 4.0,
+                            body.y,
+                            ctx.theme.colors.text_tertiary,
+                            &ctx.aux_style(),
+                            body.width - 8.0,
+                            WrapMode::Word,
+                        );
+                    }
+                }
+                ctx.pop_clip();
+            } else {
+                let list = page.skill_list().to_vec();
+                if list.is_empty() {
+                    panel_row(ctx, "暂无已加载技能", "", x, y, row_w, None, page);
+                    y += 48.0;
+                }
+                for (i, skill) in list.iter().enumerate() {
+                    panel_row(
+                        ctx,
+                        &skill.name,
+                        &skill.description,
+                        x,
+                        y,
+                        row_w,
+                        Some(AgentHit::SkillEntry(i)),
+                        page,
+                    );
+                    y += 52.0;
+                }
+            }
         }
         OpenPanel::None => {}
     }

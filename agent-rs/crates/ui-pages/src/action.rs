@@ -102,4 +102,25 @@ pub enum UiAction {
     BrowserChrome(BrowserChromeAction),
     /// Ask the runtime to re-send the snapshot (used after reconnect / resume).
     RequestSnapshot,
+    /// Persist a first-run / settings provider setup. The host writes the
+    /// provider credentials and default model to its config store, then reloads
+    /// the model list.
+    SaveProviderSetup {
+        /// Provider identifier, e.g. `"openai"`, `"anthropic"` or `"custom"`.
+        name: String,
+        /// Protocol: `"openai-chat"`, `"openai-responses"` or `"anthropic"`.
+        api: String,
+        /// Provider base URL (already defaulted when the field was left blank).
+        base_url: String,
+        /// API key as typed; an empty value means the host keeps the stored key.
+        api_key: String,
+        /// Default model id.
+        model_id: String,
+    },
+    /// Close the setup card / settings panel / skills panel (host-side no-op
+    /// beyond a UI state refresh).
+    ClosePanel,
+    /// Request the host to load a skill's full text; the host answers through
+    /// [`UiApp::set_skill_content`](crate::UiApp).
+    RequestSkillContent { name: String },
 }
