@@ -37,3 +37,33 @@ local.properties
 .swp
 ehthumbs.db
 Thumbs.db
+
+# ---- Termux Agent project additions ----
+# Rust build artifacts (CI builds them; never commit)
+/agent-rs/target/
+/agent-rs/**/target/
+# Prebuilt native agent library (produced by scripts/build-agent-so.sh in CI)
+/app/src/main/jniLibs/
+# Local secrets / configuration (never commit)
+local.properties
+.env
+.env.*
+keystore.properties
+*.keystore
+*.jks
+!app/testkey_untrusted.jks
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+# Internal design / discussion documents must never be committed
+TermuxAgent-DESIGN.md
+*DESIGN*.md
+*草稿*
+*商讨*
+*.apk
+*.aab
+*.so
+!app/src/main/jni/*.so
