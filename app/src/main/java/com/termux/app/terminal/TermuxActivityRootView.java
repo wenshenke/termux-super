@@ -101,6 +101,28 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
         ROOT_VIEW_LOGGING_ENABLED = value;
     }
 
+    /**
+     * Current bottom margin of the root view, or 0 when the host container uses
+     * a layout-params type without margins (for example a ViewPager slot).
+     */
+    private int getRootBottomMargin() {
+        ViewGroup.LayoutParams lp = getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            return ((ViewGroup.MarginLayoutParams) lp).bottomMargin;
+        }
+        return 0;
+    }
+
+    /** Apply a bottom margin when the host layout params support margins. */
+    private void setRootBottomMargin(int px) {
+        ViewGroup.LayoutParams lp = getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams margins = (ViewGroup.MarginLayoutParams) lp;
+            margins.setMargins(0, 0, 0, px);
+            setLayoutParams(margins);
+        }
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
@@ -108,9 +130,7 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
         if (marginBottom != null) {
             if (ROOT_VIEW_LOGGING_ENABLED)
                 Logger.logVerbose(LOG_TAG, "onMeasure: Setting bottom margin to " + marginBottom);
-            ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams) getLayoutParams();
-            params.setMargins(0, 0, 0, marginBottom);
-            setLayoutParams(params);
+            setRootBottomMargin(marginBottom);
             marginBottom = null;
             requestLayout();
         }
@@ -128,7 +148,7 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
         if (root_view_logging_enabled)
             Logger.logVerbose(LOG_TAG, ":\nonGlobalLayout:");
 
-        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) getLayoutParams();
+        final int currentBottomMargin = getRootBottomMargin();
 
         // Get the position Rects of the bottom space view and the main window holding it
         Rect[] windowAndViewRects = ViewUtils.getWindowAndViewRects(bottomSpaceView, mStatusBarHeight);
@@ -141,14 +161,14 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
         // If the bottomSpaceViewRect is inside the windowAvailableRect, then it must be completely visible
         //boolean isVisible = windowAvailableRect.contains(bottomSpaceViewRect); // rect.right comparison often fails in landscape
         boolean isVisible = ViewUtils.isRectAbove(windowAvailableRect, bottomSpaceViewRect);
-        boolean isVisibleBecauseMargin = (windowAvailableRect.bottom == bottomSpaceViewRect.bottom) && params.bottomMargin > 0;
+        boolean isVisibleBecauseMargin = (windowAvailableRect.bottom == bottomSpaceViewRect.bottom) && currentBottomMargin > 0;
         boolean isVisibleBecauseExtraMargin = ((bottomSpaceViewRect.bottom - windowAvailableRect.bottom) < 0);
 
         if (root_view_logging_enabled) {
             Logger.logVerbose(LOG_TAG, "windowAvailableRect " + ViewUtils.toRectString(windowAvailableRect) + ", bottomSpaceViewRect " + ViewUtils.toRectString(bottomSpaceViewRect));
             Logger.logVerbose(LOG_TAG, "windowAvailableRect.bottom " + windowAvailableRect.bottom +
                 ", bottomSpaceViewRect.bottom " +bottomSpaceViewRect.bottom +
-                ", diff " + (bottomSpaceViewRect.bottom - windowAvailableRect.bottom) + ", bottom " + params.bottomMargin +
+                ", diff " + (bottomSpaceViewRect.bottom - windowAvailableRect.bottom) + ", bottom " + currentBottomMargin +
                 ", isVisible " + windowAvailableRect.contains(bottomSpaceViewRect) + ", isRectAbove " + ViewUtils.isRectAbove(windowAvailableRect, bottomSpaceViewRect) +
                 ", isVisibleBecauseMargin " + isVisibleBecauseMargin + ", isVisibleBecauseExtraMargin " + isVisibleBecauseExtraMargin);
         }
@@ -187,7 +207,7 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
                 return;
             }
 
-            boolean setMargin = params.bottomMargin != 0;
+            boolean setMargin = currentBottomMargin != 0;
 
             // If visible because of extra margin, i.e the bottom of bottomSpaceViewRect is above that of windowAvailableRect
             // onGlobalLayout: windowAvailableRect 1408, bottomSpaceViewRect 1232, diff -176, bottom 0, isVisible true, isVisibleBecauseMargin false, isVisibleBecauseExtraMargin false
@@ -210,8 +230,7 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
             if (setMargin) {
                 if (root_view_logging_enabled)
                     Logger.logVerbose(LOG_TAG, "Setting bottom margin to 0");
-                params.setMargins(0, 0, 0, 0);
-                setLayoutParams(params);
+                setRootBottomMargin(0);
             } else {
                 if (root_view_logging_enabled)
                     Logger.logVerbose(LOG_TAG, "Bottom margin already equals 0");
@@ -229,9 +248,9 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
             int pxHidden = bottomSpaceViewRect.bottom - windowAvailableRect.bottom;
 
             if (root_view_logging_enabled)
-                Logger.logVerbose(LOG_TAG, "pxHidden " + pxHidden + ", bottom " + params.bottomMargin);
+                Logger.logVerbose(LOG_TAG, "pxHidden " + pxHidden + ", bottom " + currentBottomMargin);
 
-            boolean setMargin = params.bottomMargin != pxHidden;
+            boolean setMargin = currentBottomMargin != pxHidden;
 
             // If invisible despite margin, i.e a margin was added, but the bottom of bottomSpaceViewRect
             // is still below that of windowAvailableRect, this will trigger OnGlobalLayoutListener
@@ -240,8 +259,8 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
             // onMeasure: Setting bottom margin to 176
             // onGlobalLayout: windowAvailableRect 1232, bottomSpaceViewRect 1408, diff 176, bottom 176, isVisible false, isVisibleBecauseMargin false, isVisibleBecauseExtraMargin false
             // onGlobalLayout: Bottom margin already equals 176
-            if (pxHidden > 0 && params.bottomMargin > 0) {
-                if (pxHidden != params.bottomMargin) {
+            if (pxHidden > 0 && currentBottomMargin > 0) {
+                if (pxHidden != currentBottomMargin) {
                     if (root_view_logging_enabled)
                         Logger.logVerbose(LOG_TAG, "Force setting margin to 0 since not visible due to wrong margin");
                     pxHidden = 0;
@@ -262,8 +281,7 @@ public class TermuxActivityRootView extends LinearLayout implements ViewTreeObse
             if (setMargin) {
                 if (root_view_logging_enabled)
                     Logger.logVerbose(LOG_TAG, "Setting bottom margin to " + pxHidden);
-                params.setMargins(0, 0, 0, pxHidden);
-                setLayoutParams(params);
+                setRootBottomMargin(pxHidden);
                 lastMarginBottom = pxHidden;
             } else {
                 if (root_view_logging_enabled)
