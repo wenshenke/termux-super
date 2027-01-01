@@ -115,7 +115,7 @@ jobs:
           targets: ${{ env.triple }}
 
       - name: Cache Rust registry, git sources and target dir (per ABI)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -127,7 +127,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Cache Gradle caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.gradle/caches
           key: ${{ runner.os }}-gradle-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
