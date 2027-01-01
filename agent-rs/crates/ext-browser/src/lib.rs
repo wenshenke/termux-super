@@ -9,6 +9,8 @@
 //! runtime assembly layer calls with the host browser bridge. The extension
 //! identifier is [`EXTENSION_NAME`].
 
+mod tool;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,7 +22,6 @@ pub const EXTENSION_NAME: &str = "browser";
 
 /// Built-in extension exposing the deferred `browser` tool.
 pub struct BrowserExtension {
-    #[allow(dead_code)]
     browser: Arc<dyn BrowserBridge>,
 }
 
@@ -38,11 +39,15 @@ impl Extension for BrowserExtension {
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Drive the in-app browser (open/snapshot/screenshot/eval/act/tabs).")
+        Some("Drive the in-app browser (open/snapshot/screenshot/eval/act/tabs/console/shutdown).")
     }
 
-    async fn init(&self, _api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
-        // Implementation owned by the ext-browser stream.
+    async fn init(&self, api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
+        let browser = self.browser.clone();
+        api.register_tool(tool::declaration(), move |invocation, context| {
+            let browser = browser.clone();
+            async move { tool::execute(browser, invocation, &context).await }
+        })?;
         Ok(())
     }
 }

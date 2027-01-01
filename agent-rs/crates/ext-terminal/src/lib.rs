@@ -9,6 +9,8 @@
 //! runtime assembly layer calls with the host terminal bridge. The extension
 //! identifier is [`EXTENSION_NAME`].
 
+mod tool;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,7 +22,6 @@ pub const EXTENSION_NAME: &str = "terminal";
 
 /// Built-in extension exposing the deferred `terminal` tool.
 pub struct TerminalExtension {
-    #[allow(dead_code)]
     terminal: Arc<dyn TerminalBridge>,
 }
 
@@ -41,8 +42,12 @@ impl Extension for TerminalExtension {
         Some("Drive the visible Termux terminal session (list/new/send/keys/screen/close).")
     }
 
-    async fn init(&self, _api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
-        // Implementation owned by the ext-terminal stream.
+    async fn init(&self, api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
+        let terminal = self.terminal.clone();
+        api.register_tool(tool::declaration(), move |invocation, context| {
+            let terminal = terminal.clone();
+            async move { tool::execute(terminal, invocation, &context).await }
+        })?;
         Ok(())
     }
 }

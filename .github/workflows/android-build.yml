@@ -178,6 +178,13 @@ jobs:
           fi
 
       # --- Gradle ----------------------------------------------------------
+      - name: Stage bundled agent skills into APK assets
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/agent-skills
+          cp -R agent-rs/skills/. app/src/main/assets/agent-skills/
+          find app/src/main/assets/agent-skills -type f -name 'SKILL.md' | sort
+
       - name: Assemble APK
         run: scripts/build-apk.sh "${{ inputs.build_type || 'debug' }}" "${{ matrix.abi }}"
 
@@ -210,6 +217,22 @@ jobs:
           echo "artifact_name=termux-super-${BUILD_TYPE}-${ABI}-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "artifact_path=$APK" >> "$GITHUB_OUTPUT"
           ls -la dist/
+
+      - name: Verify APK contains the native agent library
+        run: |
+          set -euo pipefail
+          ABI="${{ matrix.abi }}"
+          APK="${{ steps.stage.outputs.artifact_path }}"
+          echo "APK contents (native libs):"
+          unzip -l "$APK" | grep -E 'lib/.*\.so' || true
+          if ! unzip -l "$APK" | grep -q "lib/${ABI}/libtermux_agent.so"; then
+            echo "APK $APK does not contain lib/${ABI}/libtermux_agent.so" >&2
+            exit 1
+          fi
+          if ! unzip -l "$APK" | grep -q "assets/agent-skills/"; then
+            echo "APK $APK does not contain assets/agent-skills/" >&2
+            exit 1
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

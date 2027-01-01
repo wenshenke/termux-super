@@ -114,6 +114,17 @@ impl UiApp {
         self.prefs = prefs;
     }
 
+    /// Mutable access to the shared font store so the host can register
+    /// platform font files (monospace / CJK / emoji fallbacks) before drawing.
+    pub fn fonts_mut(&mut self) -> &mut FontStore {
+        &mut self.fonts
+    }
+
+    /// Whether at least one face has been registered with the font store.
+    pub fn has_fonts(&self) -> bool {
+        self.fonts.has_fonts()
+    }
+
     /// Replace all UI state from a reconnect snapshot (design §7.2 / §7.5).
     pub fn set_snapshot(&mut self, snapshot: SessionSnapshot) {
         self.last_applied_seq = snapshot.last_event_seq;

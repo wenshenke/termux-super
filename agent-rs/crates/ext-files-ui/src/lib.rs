@@ -9,6 +9,8 @@
 //! runtime assembly layer calls with the host files-UI bridge. The extension
 //! identifier is [`EXTENSION_NAME`].
 
+mod tool;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,7 +22,6 @@ pub const EXTENSION_NAME: &str = "files-ui";
 
 /// Built-in extension exposing the deferred `fm_show` tool.
 pub struct FilesUiExtension {
-    #[allow(dead_code)]
     files_ui: Arc<dyn FilesUiBridge>,
 }
 
@@ -41,8 +42,12 @@ impl Extension for FilesUiExtension {
         Some("Reveal a file or directory in the visible file-manager screen.")
     }
 
-    async fn init(&self, _api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
-        // Implementation owned by the ext-files-ui stream.
+    async fn init(&self, api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {
+        let files_ui = self.files_ui.clone();
+        api.register_tool(tool::declaration(), move |invocation, context| {
+            let files_ui = files_ui.clone();
+            async move { tool::execute(files_ui, invocation, &context).await }
+        })?;
         Ok(())
     }
 }

@@ -112,6 +112,23 @@ fi
 # Translate the triple to the CARGO_TARGET_<NAME>_LINKER variable suffix.
 TARGET_UPPER="$(printf '%s' "$TRIPLE" | tr '[:lower:]-' '[:upper:]_')"
 LINKER_VAR="CARGO_TARGET_${TARGET_UPPER}_LINKER"
+TARGET_US="$(printf '%s' "$TRIPLE" | tr '-' '_')"
+
+# The NDK clang wrapper doubles as the C/C++ compiler for build scripts
+# (ring, libsqlite3-sys, etc.). The NDK ships an API-leveled clang for each
+# target; fall back to the generic clang when that wrapper is missing.
+CLANG_WRAPPER="$TOOLCHAIN_DIR/bin/${LINKER_NAME}"
+if [ ! -x "$CLANG_WRAPPER" ]; then
+  CLANG_WRAPPER="$TOOLCHAIN_DIR/bin/clang"
+fi
+if [ ! -x "$CLANG_WRAPPER" ]; then
+  echo "[agent-so] NDK clang not found under $TOOLCHAIN_DIR/bin" >&2
+  exit 1
+fi
+CXX_WRAPPER="$TOOLCHAIN_DIR/bin/${TRIPLE}${ANDROID_API}-clang++"
+if [ ! -x "$CXX_WRAPPER" ]; then
+  CXX_WRAPPER="$TOOLCHAIN_DIR/bin/clang++"
+fi
 
 echo "[agent-so] ABI=$ABI triple=$TRIPLE"
 echo "[agent-so] NDK=$NDK_ROOT"
@@ -122,6 +139,13 @@ echo "[agent-so] linker=$LINKER"
   env \
     "$LINKER_VAR=$LINKER" \
     AR="$AR_TOOL" \
+    "AR_${TRIPLE//-/_}=$AR_TOOL" \
+    "CC_${TRIPLE}=$CLANG_WRAPPER" \
+    "CC_${TARGET_US}=$CLANG_WRAPPER" \
+    "CXX_${TRIPLE}=$CXX_WRAPPER" \
+    "CXX_${TARGET_US}=$CXX_WRAPPER" \
+    "CFLAGS_${TRIPLE}=--sysroot=$TOOLCHAIN_DIR/sysroot" \
+    "CFLAGS_${TARGET_US}=--sysroot=$TOOLCHAIN_DIR/sysroot" \
     cargo build --release -p android-shell --target "$TRIPLE"
 )
 
