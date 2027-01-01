@@ -4,17 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "agent-cli"
+path = "src/main.rs"
+
 [dependencies]
 agent-runtime = { workspace = true }
 agent-core = { workspace = true }
 agent-protocol = { workspace = true }
-model-providers = { workspace = true }
+bridge-api = { workspace = true }
 session-store = { workspace = true }
-extension-host = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
-futures = { workspace = true }
-
