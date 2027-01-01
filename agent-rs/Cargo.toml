@@ -65,7 +65,7 @@ tiny-skia = "0.11"
 cosmic-text = "0.12"
 
 # android
-jni = "0.21"
+jni = "0.22"
 
 [profile.release]
 opt-level = 3
