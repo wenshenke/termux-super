@@ -21,17 +21,12 @@ pub enum ToolExposure {
 }
 
 /// Whether a tool batch may run in parallel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionMode {
+    #[default]
     Parallel,
     Sequential,
-}
-
-impl Default for ExecutionMode {
-    fn default() -> Self {
-        Self::Parallel
-    }
 }
 
 /// Complete declaration of a model-callable tool.
