@@ -3,7 +3,7 @@
 //! Multiple extensions may subscribe to the same event; handlers run in
 //! registration order as a chain.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 
 use agent_core::hooks::BeforeToolCallDecision;
 use agent_core::tools::ToolInvocation;
@@ -143,7 +143,23 @@ pub enum HookHandler {
 }
 
 /// Shared read view used by `tool_search` and active-tool queries.
+///
+/// The registry is held behind a `Weak` so the host does not keep a strong
+/// registry reference; the weak slot is replaceable via [`rebind`] after the
+/// caller allocates the registry `Arc`.
 pub struct ToolSearchView {
-    pub registry: std::sync::Weak<agent_core::tools::ToolRegistry>,
+    pub registry: RwLock<Weak<agent_core::tools::ToolRegistry>>,
     pub active: Arc<ActiveToolSet>,
+}
+
+impl ToolSearchView {
+    /// Bind the weak registry view to a freshly allocated registry `Arc`.
+    pub fn rebind(&self, registry: &Arc<agent_core::tools::ToolRegistry>) {
+        *self.registry.write().unwrap() = Arc::downgrade(registry);
+    }
+
+    /// Upgrade the weak registry view, if the registry is still alive.
+    pub fn upgrade_registry(&self) -> Option<Arc<agent_core::tools::ToolRegistry>> {
+        self.registry.read().unwrap().upgrade()
+    }
 }

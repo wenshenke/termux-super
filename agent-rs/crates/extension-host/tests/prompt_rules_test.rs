@@ -56,7 +56,7 @@ fn tool_search_guidelines_injected_when_active() {
     let parts = SystemPromptParts::default();
     let active = Arc::new(ActiveToolSet::new(Arc::new(|_| {})));
     let view = Arc::new(ToolSearchView {
-        registry: std::sync::Weak::new(),
+        registry: std::sync::RwLock::new(std::sync::Weak::new()),
         active,
     });
     let tool = extension_host::tool_search::ToolSearchTool::new(view);

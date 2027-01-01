@@ -38,7 +38,7 @@ async fn deferred_tool_is_inactive_then_activated_then_removed() {
         "deferred tool starts inactive"
     );
 
-    let activated = active.activate(&["browser".to_string()], &registry).await;
+    let activated = active.activate(&["browser".to_string()]).await;
     assert!(activated.iter().any(|n| n == "browser"));
     assert!(active.is_active("browser"));
 
@@ -49,7 +49,7 @@ async fn deferred_tool_is_inactive_then_activated_then_removed() {
     );
 
     // Deactivation: the tool leaves the active set again.
-    let removed = active.set_active(&["bash".to_string()], &registry).await;
+    let removed = active.set_active(&["bash".to_string()]).await;
     assert!(!removed.iter().any(|n| n == "browser"));
     assert!(!active.is_active("browser"));
 }

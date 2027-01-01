@@ -27,7 +27,7 @@ pub mod tool_search;
 
 pub use active_tools::ActiveToolSet;
 pub use api::{CommandHandler, CommandSpec, ExtensionApi, ToolHandler};
-pub use error::ExtensionError;
+pub use error::{ExtensionError, ExtensionResult};
 pub use extension::Extension;
 pub use external::{ExternalConfig, ExternalExtensionManager, ExternalStatus, ExternalStatusInfo};
 pub use hooks::{EventName, InputResolution, ToolSearchView};

@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agent_core::tools::{Tool, ToolContext, ToolInvocation, ToolRegistry};
 use agent_protocol::ToolExposure;
@@ -13,7 +13,7 @@ use common::{register_stub, test_tool_context, MockShellRunner};
 
 fn search_view(registry: &Arc<ToolRegistry>, active: &Arc<ActiveToolSet>) -> Arc<ToolSearchView> {
     Arc::new(ToolSearchView {
-        registry: Arc::downgrade(registry),
+        registry: RwLock::new(Arc::downgrade(registry)),
         active: active.clone(),
     })
 }
@@ -84,6 +84,7 @@ async fn keyword_search_finds_deferred_tool_and_activates() {
     });
 
     let active = Arc::new(ActiveToolSet::new(Arc::new(|_| {})));
+    active.seed(&registry).await;
     let tool = extension_host::tool_search::ToolSearchTool::new(search_view(&registry, &active));
 
     let inv = ToolInvocation {

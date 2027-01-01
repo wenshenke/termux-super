@@ -59,14 +59,11 @@ async fn set_active_enforces_exposure_rules() {
     active.seed(&registry).await;
 
     let names = active
-        .set_active(
-            &[
-                "browser".to_string(),
-                "secret".to_string(),
-                "nope".to_string(),
-            ],
-            &registry,
-        )
+        .set_active(&[
+            "browser".to_string(),
+            "secret".to_string(),
+            "nope".to_string(),
+        ])
         .await;
 
     assert!(has(&names, "bash"), "core tool must stay active");
@@ -94,7 +91,7 @@ async fn activate_only_adds_without_removing() {
     let active = ActiveToolSet::new(Arc::new(|_| {}));
     active.seed(&registry).await;
 
-    let names = active.activate(&["browser".to_string()], &registry).await;
+    let names = active.activate(&["browser".to_string()]).await;
     assert!(has(&names, "bash"));
     assert!(has(&names, "browser"));
 }
@@ -108,13 +105,13 @@ async fn active_set_is_concurrent() {
     ]);
 
     let active = Arc::new(ActiveToolSet::new(Arc::new(|_| {})));
+    active.seed(&registry).await;
     let mut tasks = Vec::new();
     for i in 0..8 {
         let active = active.clone();
-        let registry = registry.clone();
         tasks.push(tokio::spawn(async move {
             let name = if i % 2 == 0 { "browser" } else { "terminal" };
-            active.activate(&[name.to_string()], &registry).await;
+            active.activate(&[name.to_string()]).await;
         }));
     }
     for task in tasks {

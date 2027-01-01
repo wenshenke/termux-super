@@ -19,9 +19,15 @@ pub type ActiveToolsChangeCallback = Arc<dyn Fn(&[String]) + Send + Sync>;
 /// - `Core` tools are always active and can never be turned off;
 /// - `Hidden` tools and unknown names are silently ignored;
 /// - `Active` / `Deferred` tools are active only when explicitly listed.
+///
+/// The exposure rules are snapshotted from the registry once at
+/// [`ActiveToolSet::seed`]; subsequent activation / deactivation operates on
+/// the snapshot, so the active set never needs a mutable registry handle.
 #[derive(Clone)]
 pub struct ActiveToolSet {
     inner: Arc<RwLock<BTreeSet<String>>>,
+    core: Arc<RwLock<BTreeSet<String>>>,
+    activatable: Arc<RwLock<BTreeSet<String>>>,
     on_change: ActiveToolsChangeCallback,
 }
 
@@ -38,48 +44,42 @@ impl ActiveToolSet {
     pub fn new(on_change: ActiveToolsChangeCallback) -> Self {
         Self {
             inner: Arc::new(RwLock::new(BTreeSet::new())),
+            core: Arc::new(RwLock::new(BTreeSet::new())),
+            activatable: Arc::new(RwLock::new(BTreeSet::new())),
             on_change,
         }
     }
 
-    /// Replace the active set with the requested names, applying the exposure
-    /// rules against `registry`. Returns the resulting active tool names.
-    pub async fn set_active(&self, requested: &[String], registry: &ToolRegistry) -> Vec<String> {
-        let decls = registry.declarations();
-        let core: BTreeSet<String> = decls
-            .iter()
-            .filter(|d| d.exposure == ToolExposure::Core)
-            .map(|d| d.name.clone())
-            .collect();
-
-        let mut next: BTreeSet<String> = core.clone();
-        for name in requested {
-            if let Some(decl) = decls.iter().find(|d| &d.name == name) {
-                if decl.is_activatable() {
-                    next.insert(name.clone());
-                }
-            }
-            // Unknown names and Hidden tools are silently ignored.
-        }
-
-        {
-            let mut guard = self.inner.write().unwrap();
-            *guard = next;
-        }
-        let names = self.active_names();
-        (self.on_change)(&names);
-        names
-    }
-
-    /// Seed the active set from the registry's default active tools.
+    /// Snapshot the exposure rules from `registry` and seed the active set
+    /// with the default-active tools.
     pub async fn seed(&self, registry: &ToolRegistry) -> Vec<String> {
-        let defaults: Vec<String> = registry
-            .declarations()
+        let decls = registry.declarations();
+        let mut core = BTreeSet::new();
+        let mut activatable = BTreeSet::new();
+        for decl in &decls {
+            if decl.exposure == ToolExposure::Core {
+                core.insert(decl.name.clone());
+            }
+            if decl.is_activatable() {
+                activatable.insert(decl.name.clone());
+            }
+        }
+        *self.core.write().unwrap() = core;
+        *self.activatable.write().unwrap() = activatable;
+
+        let defaults: Vec<String> = decls
             .into_iter()
             .filter(|d| d.is_active_by_default())
             .map(|d| d.name)
             .collect();
-        self.set_active(&defaults, registry).await
+        self.apply(&defaults)
+    }
+
+    /// Replace the active set with the requested names, applying the exposure
+    /// rules against the snapshotted registry. Returns the resulting active
+    /// tool names.
+    pub async fn set_active(&self, requested: &[String]) -> Vec<String> {
+        self.apply(requested)
     }
 
     /// Current active tool names in sorted order.
@@ -94,11 +94,31 @@ impl ActiveToolSet {
 
     /// Add the given names to the active set (activation-only; never removes
     /// tools). Unknown / hidden names are ignored.
-    pub async fn activate(&self, names: &[String], registry: &ToolRegistry) -> Vec<String> {
+    pub async fn activate(&self, names: &[String]) -> Vec<String> {
         let mut current = self.active_names();
         for name in names {
             current.push(name.clone());
         }
-        self.set_active(&current, registry).await
+        self.apply(&current)
+    }
+
+    fn apply(&self, requested: &[String]) -> Vec<String> {
+        let core = self.core.read().unwrap().clone();
+        let activatable = self.activatable.read().unwrap().clone();
+        let mut next: BTreeSet<String> = core;
+        for name in requested {
+            if activatable.contains(name) {
+                next.insert(name.clone());
+            }
+            // Unknown names and Hidden tools are silently ignored.
+        }
+
+        {
+            let mut guard = self.inner.write().unwrap();
+            *guard = next;
+        }
+        let names = self.active_names();
+        (self.on_change)(&names);
+        names
     }
 }

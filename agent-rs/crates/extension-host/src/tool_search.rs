@@ -157,7 +157,7 @@ impl Tool for ToolSearchTool {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let registry: Arc<ToolRegistry> = match self.view.registry.upgrade() {
+        let registry: Arc<ToolRegistry> = match self.view.upgrade_registry() {
             Some(registry) => registry,
             None => return ToolResultPayload::error("tool registry unavailable", None),
         };
@@ -196,7 +196,7 @@ impl Tool for ToolSearchTool {
                 .map(|d| d.name.clone())
                 .collect();
             if !names.is_empty() {
-                self.view.active.activate(&names, &registry).await;
+                self.view.active.activate(&names).await;
             }
             let mut lines = Vec::new();
             for d in &hits {

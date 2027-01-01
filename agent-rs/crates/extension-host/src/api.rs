@@ -268,7 +268,7 @@ impl<'a> ExtensionApi<'a> {
 
     /// Replace the active tool set, enforcing the exposure rules.
     pub async fn set_active_tools(&self, names: &[String]) -> Vec<String> {
-        self.active_tools.set_active(names, self.registry).await
+        self.active_tools.set_active(names).await
     }
 
     /// Names of the currently active tools.

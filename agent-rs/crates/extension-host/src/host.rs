@@ -3,13 +3,13 @@
 //! loop hooks to registered extension handlers.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
-use agent_core::context::{AgentContext, AgentRunState};
+use agent_core::context::{resolve_active_tools, AgentContext, AgentRunState};
 use agent_core::hooks::{AgentLoopHooks, BeforeToolCallDecision, HookError, TurnDecision};
-use agent_core::tools::{ToolInvocation, ToolRegistry};
-use agent_protocol::AgentMessage;
-use agent_protocol::ToolResultPayload;
+use agent_core::tools::{Tool, ToolInvocation, ToolRegistry};
+use agent_protocol::{AgentMessage, ToolResultPayload};
+use tokio_util::sync::CancellationToken;
 
 use crate::active_tools::ActiveToolSet;
 use crate::api::{CommandHandler, CommandSpec, ExtensionApi, RegistrationBuffer};
@@ -36,6 +36,11 @@ pub struct ExtensionHost {
     commands: HashMap<String, RegisteredCommand>,
     hooks: HookRegistrations,
     external: Arc<ExternalExtensionManager>,
+    /// Snapshot of every registered tool, captured once [`init_all`]
+    /// completes. The host holds only a weak registry view, so this snapshot
+    /// lets it rebuild the active tool list without retaining a strong
+    /// registry reference.
+    registry_tools: OnceLock<Vec<Arc<dyn Tool>>>,
 }
 
 impl ExtensionHost {
@@ -49,8 +54,19 @@ impl ExtensionHost {
         external_config: ExternalConfig,
     ) -> Self {
         let active = Arc::new(ActiveToolSet::new(services.on_active_tools_changed.clone()));
+        Self::with_active(services, registry, external_config, active)
+    }
+
+    /// Build a host reusing a caller-supplied active tool set (tests /
+    /// embedders that need to observe or drive activation directly).
+    pub fn with_active(
+        services: HostServices,
+        registry: Arc<ToolRegistry>,
+        external_config: ExternalConfig,
+        active: Arc<ActiveToolSet>,
+    ) -> Self {
         let search_view = Arc::new(ToolSearchView {
-            registry: Arc::downgrade(&registry),
+            registry: RwLock::new(Arc::downgrade(&registry)),
             active: active.clone(),
         });
         let external = Arc::new(ExternalExtensionManager::new(
@@ -65,6 +81,7 @@ impl ExtensionHost {
             commands: HashMap::new(),
             hooks: HookRegistrations::default(),
             external,
+            registry_tools: OnceLock::new(),
         }
     }
 
@@ -78,8 +95,8 @@ impl ExtensionHost {
     ///
     /// Registration buffers are applied to the supplied registry after each
     /// extension's `init` returns. The registry is borrowed mutably for the
-    /// duration of initialization; after it returns the host only holds read
-    /// views through [`ToolSearchView`].
+    /// duration of initialization; afterwards the host only holds read views
+    /// through [`ToolSearchView`].
     pub async fn init_all(&mut self, registry: &mut ToolRegistry) -> ExtensionResult<()> {
         // The built-in meta-tool is always present.
         registry
@@ -141,7 +158,32 @@ impl ExtensionHost {
                 .register(proxy)
                 .map_err(|e| ExtensionError::Other(e.to_string()))?;
         }
+        self.registry_tools.set(registry.tools()).ok();
         Ok(())
+    }
+
+    /// Initialize all registered extensions and return the fully populated
+    /// registry `Arc` (freshly allocated, with the host's Weak view bound to
+    /// it).
+    ///
+    /// This is the [`Arc<ToolRegistry>`]-friendly counterpart of
+    /// [`init_all`](Self::init_all): the registry `Arc` must be uniquely held.
+    /// The host takes ownership, runs the same registration / external-extension
+    /// / snapshot logic, then re-allocates the `Arc` and rebinds the weak view
+    /// so `tool_search` and active-tool lookups can upgrade it.
+    pub async fn init_all_arc(
+        &mut self,
+        registry: Arc<ToolRegistry>,
+    ) -> ExtensionResult<Arc<ToolRegistry>> {
+        let mut owned = Arc::try_unwrap(registry).map_err(|_| {
+            ExtensionError::Other(
+                "init_all_arc requires the registry Arc to be uniquely held".into(),
+            )
+        })?;
+        self.init_all(&mut owned).await?;
+        let arc = Arc::new(owned);
+        self.search_view.rebind(&arc);
+        Ok(arc)
     }
 
     /// Snapshot of registered slash commands for the command palette.
@@ -214,6 +256,31 @@ impl ExtensionHost {
         self.active.clone()
     }
 
+    /// Shared read view used by `tool_search` and active-tool queries.
+    pub fn search_view(&self) -> Arc<ToolSearchView> {
+        self.search_view.clone()
+    }
+
+    /// Rebuild the kernel context's active tool list from the shared active
+    /// set, following the exposure rules against the registry.
+    fn sync_active_tools(&self, ctx: &mut AgentContext) {
+        let names = self.active.active_names();
+        if let Some(registry) = self.search_view.upgrade_registry() {
+            ctx.tools = resolve_active_tools(&registry, &names);
+            return;
+        }
+        // Weak view is unavailable (e.g. the caller unwrapped the registry
+        // for initialization): resolve against the post-init snapshot instead.
+        let Some(snapshot) = self.registry_tools.get() else {
+            return;
+        };
+        let mut registry = ToolRegistry::default();
+        for tool in snapshot {
+            let _ = registry.register(tool.clone());
+        }
+        ctx.tools = resolve_active_tools(&registry, &names);
+    }
+
     /// External subprocess extension manager.
     pub fn external(&self) -> Arc<ExternalExtensionManager> {
         self.external.clone()
@@ -232,10 +299,21 @@ impl ExtensionHost {
 impl AgentLoopHooks for ExtensionHost {
     async fn before_agent_start(
         &self,
-        _ctx: &mut AgentContext,
+        ctx: &mut AgentContext,
         _state: &mut AgentRunState,
     ) -> Result<(), HookError> {
+        self.sync_active_tools(ctx);
         self.dispatch_sync(&self.hooks.before_agent_start).await;
+        Ok(())
+    }
+
+    async fn prepare_next_turn(
+        &self,
+        ctx: &mut AgentContext,
+        _state: &mut AgentRunState,
+        _cancel: &CancellationToken,
+    ) -> Result<(), HookError> {
+        self.sync_active_tools(ctx);
         Ok(())
     }
 
