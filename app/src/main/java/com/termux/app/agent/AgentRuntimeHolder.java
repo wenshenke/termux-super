@@ -2,12 +2,17 @@ package com.termux.app.agent;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
+import android.content.res.AssetManager;
 import android.os.Handler;
 import android.os.Looper;
 
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -76,6 +81,10 @@ public final class AgentRuntimeHolder {
 
             AgentNativeBridge.setApplicationContext(context);
 
+            if (mode == MODE_MAIN) {
+                unpackSkillsAssets(context, context.getFilesDir().getAbsolutePath());
+            }
+
             String filesDir = context.getFilesDir().getAbsolutePath();
             String cacheDir = context.getCacheDir().getAbsolutePath();
             String homeDir = TermuxConstants.TERMUX_HOME_DIR_PATH;
@@ -108,6 +117,50 @@ public final class AgentRuntimeHolder {
             return packageInfo.versionName != null ? packageInfo.versionName : "";
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    /**
+     * 把 assets 下的 {@code agent-skills/} 递归解压到 {@code filesDir/skills/}。
+     * 资产缺失或解压失败时静默跳过，不阻塞初始化。
+     */
+    private static void unpackSkillsAssets(Context context, String filesDir) {
+        try {
+            AssetManager assets = context.getAssets();
+            File outRoot = new File(filesDir, "skills");
+            copyAssetTree(assets, "agent-skills", outRoot);
+        } catch (Throwable t) {
+            Logger.logDebug(LOG_TAG, "skip agent-skills assets: " + t.getMessage());
+        }
+    }
+
+    private static void copyAssetTree(AssetManager assets, String assetPath, File outDir) throws IOException {
+        String[] entries = assets.list(assetPath);
+        if (entries == null) {
+            return;
+        }
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            return;
+        }
+        for (String entry : entries) {
+            String childAsset = assetPath.isEmpty() ? entry : assetPath + "/" + entry;
+            File childOut = new File(outDir, entry);
+            String[] children = assets.list(childAsset);
+            if (children != null && children.length > 0) {
+                copyAssetTree(assets, childAsset, childOut);
+            } else {
+                if (childOut.exists() && childOut.length() > 0) {
+                    continue;
+                }
+                try (InputStream in = assets.open(childAsset);
+                     FileOutputStream out = new FileOutputStream(childOut)) {
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        out.write(buffer, 0, read);
+                    }
+                }
+            }
         }
     }
 

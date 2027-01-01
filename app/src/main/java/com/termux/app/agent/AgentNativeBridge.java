@@ -1,5 +1,7 @@
 package com.termux.app.agent;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
@@ -158,6 +160,13 @@ public final class AgentNativeBridge {
      */
     public static native String nativePollBrowserUiAction();
 
+    /**
+     * 由浏览器进程回传当前页状态（URL / 标题 / 是否安全 / 前后进可用性）给 Rust 渲染层。
+     *
+     * @param stateJson 页面状态 JSON
+     */
+    public static native void nativeBrowserState(String stateJson);
+
     // ======================================================================
     // Rust → Java 静态回调入口（可能来自任意线程，统一转主线程）
     // ======================================================================
@@ -218,6 +227,23 @@ public final class AgentNativeBridge {
             if (tabId != null) intent.putExtra(BrowserActivity.EXTRA_TAB_ID, tabId);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
+        });
+    }
+
+    /** Rust 回调：把文本写入系统剪贴板。 */
+    public static void onCopyToClipboard(String text) {
+        MAIN_HANDLER.post(() -> {
+            Context context = sAppContext;
+            if (context == null || text == null) return;
+            try {
+                ClipboardManager clipboard = (ClipboardManager)
+                        context.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("termux-agent", text));
+                }
+            } catch (Throwable t) {
+                // 剪贴板不可用不打断业务流程
+            }
         });
     }
 

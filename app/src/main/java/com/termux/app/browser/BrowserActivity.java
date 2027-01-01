@@ -120,6 +120,25 @@ public final class BrowserActivity extends AppCompatActivity {
         String tabId = getIntent().getStringExtra(EXTRA_TAB_ID);
         String url = getIntent().getStringExtra(EXTRA_URL);
         mCurrentTab = service.attachTab(tabId, url, mWebContainer);
+        pushBrowserState();
+    }
+
+    /** 把当前 WebView 的页面状态回传给 Rust 渲染层，刷新全屏地址栏 / 工具栏。 */
+    private void pushBrowserState() {
+        BrowserTab tab = mCurrentTab;
+        if (tab == null || tab.webView == null) return;
+        try {
+            String webUrl = tab.webView.getUrl();
+            JSONObject state = new JSONObject();
+            state.put("url", webUrl != null ? webUrl : "");
+            state.put("title", tab.webView.getTitle() != null ? tab.webView.getTitle() : "");
+            state.put("secure", webUrl != null && webUrl.startsWith("https:"));
+            state.put("canBack", tab.webView.canGoBack());
+            state.put("canForward", tab.webView.canGoForward());
+            AgentNativeBridge.nativeBrowserState(state.toString());
+        } catch (Throwable t) {
+            // 状态回传失败不影响浏览流程
+        }
     }
 
     @Override
@@ -168,6 +187,7 @@ public final class BrowserActivity extends AppCompatActivity {
     // ======================================================================
 
     private void pollBrowserUiAction() {
+        pushBrowserState();
         String actionJson;
         try {
             actionJson = AgentNativeBridge.nativePollBrowserUiAction();
