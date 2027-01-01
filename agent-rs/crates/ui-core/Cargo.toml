@@ -4,16 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Pure-Rust self-drawn UI engine: zero Android / JNI / system template widget dependency.
+
 [dependencies]
-agent-protocol = { workspace = true }
 taffy = { workspace = true }
 tiny-skia = { workspace = true }
-cosmic-text = { workspace = true }
+cosmic-text = { workspace = true, default-features = false, features = ["std", "swash"] }
+png = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 pulldown-cmark = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
