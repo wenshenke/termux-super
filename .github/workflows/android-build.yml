@@ -53,7 +53,7 @@ concurrency:
 env:
   ANDROID_HOME: /usr/local/lib/android/sdk
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-  NDK_VERSION: 22.1.7171670
+  NDK_VERSION: 25.2.9519653
   # Android API level aligned with minSdk 24.
   ANDROID_API: 24
 

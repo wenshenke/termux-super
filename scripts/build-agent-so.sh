@@ -11,7 +11,7 @@
 # Environment:
 #   ANDROID_NDK_HOME  NDK root (preferred).
 #   ANDROID_HOME      Fallback: <ANDROID_HOME>/ndk/<NDK_VERSION>.
-#   NDK_VERSION       Pinned NDK revision (default 22.1.7171670).
+#   NDK_VERSION       Pinned NDK revision (default 25.2.9519653).
 #
 # If the android-shell crate still has no implementation (missing crate or a
 # lib.rs containing only doc comments / stubs), the script exits 0 with a
@@ -20,7 +20,7 @@
 #
 set -euo pipefail
 
-NDK_VERSION="${NDK_VERSION:-22.1.7171670}"
+NDK_VERSION="${NDK_VERSION:-25.2.9519653}"
 ANDROID_API=24
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
