@@ -412,20 +412,19 @@ fn preserve_metadata(src: &Path, dest: &Path, caps: &FsCapabilities) {
 fn filetime_set(path: &Path, mtime: std::time::SystemTime) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = File::open(path)?;
+    let elapsed = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    // Cast through the platform field widths: on 32-bit Android targets
+    // `time_t` / `c_long` are 32-bit, on 64-bit ones they are 64-bit.
     let times: [libc::timespec; 2] = [
         libc::timespec {
             tv_sec: 0,
-            tv_nsec: libc::UTIME_OMIT,
+            tv_nsec: libc::UTIME_OMIT as _,
         },
         libc::timespec {
-            tv_sec: mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_secs() as i64,
-            tv_nsec: mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .subsec_nanos() as i64,
+            tv_sec: elapsed.as_secs() as _,
+            tv_nsec: elapsed.subsec_nanos() as _,
         },
     ];
     // SAFETY: raw fd is owned by `fd`, times array is valid.
