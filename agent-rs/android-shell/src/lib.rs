@@ -111,6 +111,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
             skills_dir: None,
             model_options: Vec::new(),
             degraded: false,
+            skills: Default::default(),
             gesture: Default::default(),
             density: std::sync::Mutex::new(1.0),
         };
@@ -121,8 +122,9 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
     let skills_dir = paths.files_dir.join("skills");
 
     match bootstrap::assemble_runtime(&paths) {
-        Ok((runtime, handle, model_options)) => {
+        Ok((runtime, handle, model_options, degraded)) => {
             let pump_handle = handle.clone();
+            let skills = bootstrap::build_registry(&paths);
             let state = ShellState {
                 mode,
                 paths,
@@ -133,7 +135,8 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
                 terminal_cache: std::sync::Mutex::new(Vec::new()),
                 skills_dir: Some(skills_dir),
                 model_options,
-                degraded: false,
+                degraded,
+                skills,
                 gesture: Default::default(),
                 density: std::sync::Mutex::new(1.0),
             };
@@ -154,6 +157,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
                 skills_dir: None,
                 model_options: Vec::new(),
                 degraded: true,
+                skills: Default::default(),
                 gesture: Default::default(),
                 density: std::sync::Mutex::new(1.0),
             };
@@ -201,6 +205,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeSendCommand(
     };
 
     let reply = handle.send_command_blocking(command);
+    dispatch::process_reply(&reply);
     reply_to_env(&mut env, &reply)
 }
 
@@ -622,9 +627,15 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeOnBrowserEve
     _class: JClass,
     event_json: JString,
 ) {
-    let _raw = native_bridge::java_string(&mut env, JObject::from(event_json));
+    let raw = native_bridge::java_string(&mut env, JObject::from(event_json)).unwrap_or_default();
+    let event: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    let url = event
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
     // Refresh the browser panel tabs off the callback thread.
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let browser = bridges::JniBrowserBridge;
         if let Ok(tabs) = futures::executor::block_on(browser.tabs_list()) {
             let views: Vec<ui_pages::BrowserTabView> = tabs
@@ -639,11 +650,13 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeOnBrowserEve
                 .collect();
             let state = state::lock();
             if let Some(state) = state.as_ref() {
-                state
-                    .app
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .set_browser_tabs(views);
+                let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+                guard.set_browser_tabs(views);
+                if !url.is_empty() {
+                    guard.browser_set_address(url);
+                }
+                guard.browser_set_process_status(true, None);
+                drop(guard);
                 dispatch::notify_page(4);
             }
         }

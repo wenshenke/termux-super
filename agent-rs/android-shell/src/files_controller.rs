@@ -125,6 +125,7 @@ pub fn list_and_feed(state: &ShellState, pane: usize, abs_path: &str) {
     let ui_entries: Vec<FileEntry> = entries.iter().map(engine_to_ui).collect();
     let segments = breadcrumb(abs_path);
     let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+    guard.files_clear_selection(pane);
     guard.set_files_entries(pane, segments, ui_entries);
     drop(guard);
     dispatch::notify_page(PAGE_FILES);
@@ -226,11 +227,21 @@ fn operate(state: &ShellState, pane: usize, op: FilesOp, indices: &[usize]) {
                 }
             }
         }
-        FilesOp::SelectAll | FilesOp::InvertSelection => {
-            // The page facade currently only exposes a read-only `files()` view;
-            // the select-all / invert selection host hook is recorded as a gap
-            // until a mutable facade method lands in ui-pages.
-            post_notice("全选 / 反选将在后续版本支持")
+        FilesOp::SelectAll => {
+            state
+                .app
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .files_select_all(pane);
+            dispatch::notify_page(PAGE_FILES);
+        }
+        FilesOp::InvertSelection => {
+            state
+                .app
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .files_invert_selection(pane);
+            dispatch::notify_page(PAGE_FILES);
         }
         FilesOp::Rename
         | FilesOp::Compress

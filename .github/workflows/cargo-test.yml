@@ -47,6 +47,14 @@ jobs:
         working-directory: agent-rs
         run: cargo test --workspace --exclude android-shell
 
-      - name: cargo clippy (deny warnings)
+      - name: cargo check/test android-shell (host stubs for Android-only paths)
         working-directory: agent-rs
-        run: cargo clippy --workspace --exclude android-shell --all-targets -- -D warnings
+        run: |
+          cargo check -p android-shell
+          cargo test -p android-shell
+
+      - name: cargo clippy (deny warnings, workspace + android-shell)
+        working-directory: agent-rs
+        run: |
+          cargo clippy --workspace --exclude android-shell --all-targets -- -D warnings
+          cargo clippy -p android-shell --all-targets -- -D warnings

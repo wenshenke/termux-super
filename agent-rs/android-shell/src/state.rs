@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use agent_runtime::{AgentRuntime, AgentSessionHandle};
 use bridge_api::terminal::TerminalSessionInfo;
+use session_store::skills::SkillRegistry;
 use ui_pages::ModelOption;
 use ui_pages::UiApp;
 
@@ -50,6 +51,8 @@ pub struct ShellState {
     pub skills_dir: Option<PathBuf>,
     /// Preloaded model options for the Agent page model picker.
     pub model_options: Vec<ModelOption>,
+    /// Discovered skill registry; cloned per on-demand skill-content read.
+    pub skills: SkillRegistry,
     /// `true` when the runtime could not be assembled (e.g. no model config)
     /// but the UI layer still runs in degraded mode.
     pub degraded: bool,

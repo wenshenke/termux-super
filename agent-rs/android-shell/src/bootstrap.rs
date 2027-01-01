@@ -5,8 +5,10 @@ use std::sync::Arc;
 use agent_protocol::{AgentCommand, AgentEvent, AgentEventPayload};
 use agent_runtime::{AgentRuntime, ModelsBackend, RuntimeError};
 use bridge_api::{BrowserBridge, HostBridges, TerminalBridge};
+use session_store::config::ConfigStore;
 use session_store::paths::AgentPaths;
-use ui_pages::{BrowserTabView, ModelOption, TerminalSessionView, UiApp};
+use session_store::skills::SkillRegistry;
+use ui_pages::{BrowserTabView, ModelOption, SkillListItem, TerminalSessionView, UiApp};
 
 use crate::bridges::{AndroidShellRunner, JniBrowserBridge, JniFilesUiBridge, JniTerminalBridge};
 use crate::dispatch;
@@ -29,25 +31,26 @@ pub fn assemble_runtime(
         Arc<AgentRuntime>,
         agent_runtime::AgentSessionHandle,
         Vec<ModelOption>,
+        bool,
     ),
     RuntimeError,
 > {
     let agent_paths = AgentPaths::new(paths.home_dir.join(".pi-agent"));
 
-    let config = session_store::config::ConfigStore::with_paths(agent_paths.clone()).ok();
-    let (models, model_options): (ModelsBackend, Vec<ModelOption>) = match &config {
+    let config = ConfigStore::with_paths(agent_paths.clone()).ok();
+    let (models, model_options, degraded): (ModelsBackend, Vec<ModelOption>, bool) = match &config {
         Some(store) => match agent_runtime::registry_from_config(store) {
             Ok(backend) => {
                 let options = model_options_from(&*backend.resolver);
                 if options.is_empty() {
-                    (fallback_backend(), Vec::new())
+                    (fallback_backend(), Vec::new(), true)
                 } else {
-                    (backend, options)
+                    (backend, options, false)
                 }
             }
-            Err(_) => (fallback_backend(), Vec::new()),
+            Err(_) => (fallback_backend(), Vec::new(), true),
         },
-        None => (fallback_backend(), Vec::new()),
+        None => (fallback_backend(), Vec::new(), true),
     };
 
     let shell = Arc::new(AndroidShellRunner::new(
@@ -82,7 +85,7 @@ pub fn assemble_runtime(
 
     let runtime = AgentRuntime::new(options)?;
     let handle = runtime.handle();
-    Ok((runtime, handle, model_options))
+    Ok((runtime, handle, model_options, degraded))
 }
 
 fn model_options_from(
@@ -97,6 +100,95 @@ fn model_options_from(
             label: info.display_name.clone().unwrap_or(info.model_id),
         })
         .collect()
+}
+
+/// Build model options straight from the persisted models document (used after a
+/// provider setup persists and the active backend has been rebuilt).
+pub fn model_options_from_config(store: &ConfigStore) -> Vec<ModelOption> {
+    let mut options = Vec::new();
+    for provider in &store.models().providers {
+        for model in &provider.models {
+            options.push(ModelOption {
+                provider: provider.name.clone(),
+                model_id: model.id.clone(),
+                label: model.name.clone().unwrap_or(model.id.clone()),
+            });
+        }
+    }
+    options
+}
+
+/// Resolved persisted provider summary for the settings panel.
+///
+/// Returns `(provider, model, base_url, has_api_key)`. Empty strings mark a
+/// missing / unset value; the UI panel renders placeholders accordingly.
+pub fn settings_summary(store: &ConfigStore) -> (String, String, String, bool) {
+    let settings = store.settings();
+    let provider = settings
+        .default_provider
+        .clone()
+        .or_else(|| store.models().providers.first().map(|p| p.name.clone()))
+        .unwrap_or_default();
+    let model = settings
+        .default_model
+        .clone()
+        .or_else(|| {
+            store
+                .models()
+                .providers
+                .iter()
+                .find(|p| p.name == provider)
+                .and_then(|p| p.models.first().map(|m| m.id.clone()))
+        })
+        .unwrap_or_default();
+    let base_url = store
+        .models()
+        .provider(&provider)
+        .and_then(|p| p.base_url.clone())
+        .unwrap_or_default();
+    let has_api_key = store.api_key(&provider).is_some();
+    (provider, model, base_url, has_api_key)
+}
+
+/// Discover the installed skill registry over the user-level and bundled dirs,
+/// mirroring the runtime's own directory resolution.
+pub fn build_registry(paths: &ShellPaths) -> SkillRegistry {
+    let agent_paths = AgentPaths::new(paths.home_dir.join(".pi-agent"));
+    let bundled = [paths.files_dir.join("skills")];
+    let mut registry = SkillRegistry::new(agent_paths.skills_dir(), bundled.to_vec(), Vec::new());
+    let _ = registry.discover();
+    registry
+}
+
+/// List discovered skills for the skills panel (non-empty names only).
+///
+/// The registry exposes only its aggregate `index_text`; parse that line format
+/// (`- name: description — absolute path`) to reconstruct the public list.
+pub fn skill_list(registry: &SkillRegistry) -> Vec<SkillListItem> {
+    let mut items = Vec::new();
+    for line in registry.index_text().lines() {
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let (name, rest) = match rest.split_once(": ") {
+            Some((name, rest)) => (name.to_owned(), rest),
+            None => (rest.to_owned(), ""),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let description = rest
+            .rsplit_once(" — ")
+            .map(|(desc, _)| desc.to_owned())
+            .unwrap_or_else(|| rest.to_owned());
+        let description = if description == "(no description)" {
+            String::new()
+        } else {
+            description
+        };
+        items.push(SkillListItem { name, description });
+    }
+    items
 }
 
 fn latest_session(paths: &AgentPaths) -> Option<std::path::PathBuf> {
@@ -132,6 +224,15 @@ pub fn bootstrap(state: &crate::state::ShellState) {
         .unwrap_or_else(|e| e.into_inner())
         .set_model_options(model_options);
 
+    let config = load_config(&state.paths);
+    let (provider, model, base_url, has_api_key) =
+        config.as_ref().map(settings_summary).unwrap_or_default();
+    let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+    guard.set_setup_required(state.degraded);
+    guard.set_settings_summary(provider, model, base_url, has_api_key);
+    guard.set_skill_list(skill_list(&state.skills));
+    drop(guard);
+
     let links = files_controller::quick_links(&state.paths);
     state
         .app
@@ -141,6 +242,13 @@ pub fn bootstrap(state: &crate::state::ShellState) {
 
     feed_terminal_sessions(state);
     feed_browser_tabs(&state.app);
+}
+
+/// Load the persisted config documents; missing / corrupt files fall back to
+/// defaults, mirroring the runtime's tolerant loading.
+pub fn load_config(paths: &ShellPaths) -> Option<ConfigStore> {
+    let agent_paths = AgentPaths::new(paths.home_dir.join(".pi-agent"));
+    ConfigStore::with_paths(agent_paths).ok()
 }
 
 fn feed_session_list(handle: &agent_runtime::AgentSessionHandle, app: &MutexApp) {

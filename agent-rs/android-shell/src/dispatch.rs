@@ -4,12 +4,14 @@
 use std::thread;
 
 use agent_protocol::AgentCommand;
+use agent_runtime::ProviderSetup;
 use bridge_api::browser::{BrowserBridge, BrowserOpenRequest};
 use bridge_api::terminal::TerminalBridge;
 use jni::objects::JValueOwned;
 use serde_json::json;
 use ui_pages::{BrowserChromeAction, HapticKind, UiAction};
 
+use crate::bootstrap;
 use crate::bridges::{JniBrowserBridge, JniTerminalBridge};
 use crate::files_controller;
 use crate::native_bridge;
@@ -71,6 +73,15 @@ fn dispatch_one(action: UiAction) {
         UiAction::TerminalKey(label) => terminal_key(label),
         UiAction::BrowserChrome(chrome) => dispatch_chrome(chrome),
         UiAction::RequestSnapshot => refresh_snapshot(),
+        UiAction::SaveProviderSetup {
+            name,
+            api,
+            base_url,
+            api_key,
+            model_id,
+        } => save_provider_setup(name, api, base_url, api_key, model_id),
+        UiAction::ClosePanel => notify_page(1),
+        UiAction::RequestSkillContent { name } => request_skill_content(name),
     }
 }
 
@@ -152,15 +163,56 @@ fn send_command(cmd: AgentCommand) {
             return;
         };
         let reply = handle.send_command_blocking(cmd);
-        if !reply.ok {
-            let message = reply
-                .error
-                .as_ref()
-                .map(|e| e.message.clone())
-                .unwrap_or_else(|| "命令执行失败".to_owned());
-            files_controller::post_notice(&message);
-        }
+        process_reply(&reply);
     });
+}
+
+/// Post-process a command reply: open a panel carried by `uiAction`, surface a
+/// failure notice, and flip back to the setup card when the model is unconfigured.
+/// Runs under short UiApp locks; never blocks on IO or the runtime.
+pub fn process_reply(reply: &agent_runtime::CommandReply) {
+    if reply.ok {
+        if let Some(panel) = reply
+            .data
+            .get("uiAction")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if is_known_panel(panel) {
+                let state = state::lock();
+                if let Some(state) = state.as_ref() {
+                    let switched = state
+                        .app
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .open_panel_for_action(panel);
+                    if switched {
+                        notify_page(1);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let error = reply.error.as_ref();
+    let code = error.map(|e| e.code.as_str()).unwrap_or("");
+    let message = error
+        .map(|e| e.message.clone())
+        .unwrap_or_else(|| "命令执行失败".to_owned());
+    files_controller::post_notice(&message);
+
+    if code == "model_config" {
+        let state = state::lock();
+        if let Some(state) = state.as_ref() {
+            state
+                .app
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_setup_required(true);
+            notify_page(1);
+        }
+    }
 }
 
 fn open_browser_tab(url: String, background: bool) {
@@ -225,6 +277,11 @@ fn close_browser_tab(id: String) {
 fn terminal_switch(index: usize) {
     let state = state::lock();
     let Some(state) = state.as_ref() else { return };
+    state
+        .app
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .terminal_switch(index);
     let sessions = state
         .terminal_cache
         .lock()
@@ -331,4 +388,158 @@ fn refresh_snapshot() {
             .set_snapshot(snapshot);
         notify_page(1);
     });
+}
+
+/// Persist a provider setup off the UI thread, then refresh the settings
+/// summary and model picker. A blank `api_key` keeps the already stored key.
+fn save_provider_setup(
+    name: String,
+    api: String,
+    base_url: String,
+    api_key: String,
+    model_id: String,
+) {
+    thread::spawn(move || {
+        let state = state::lock();
+        let Some(state) = state.as_ref() else { return };
+        let Some(handle) = state.handle.clone() else {
+            return;
+        };
+        let paths = state.paths.clone();
+
+        let stored = bootstrap::load_config(&paths).and_then(|config| config.api_key(&name));
+        let api_key = effective_api_key(&api_key, stored);
+
+        let setup = ProviderSetup {
+            name,
+            api,
+            base_url,
+            api_key,
+            model_id,
+        };
+        let reply = futures::executor::block_on(handle.apply_provider_setup(setup));
+
+        let state = state::lock();
+        let Some(state) = state.as_ref() else { return };
+
+        if reply.ok {
+            let config = bootstrap::load_config(&paths);
+            let (provider, model, base_url, has_api_key) = config
+                .as_ref()
+                .map(bootstrap::settings_summary)
+                .unwrap_or_default();
+            let model_options = config
+                .as_ref()
+                .map(bootstrap::model_options_from_config)
+                .unwrap_or_default();
+            let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_setup_required(false);
+            guard.set_settings_summary(provider, model, base_url, has_api_key);
+            guard.set_model_options(model_options);
+            drop(guard);
+            notify_page(1);
+        } else {
+            let message = reply
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| "配置保存失败".to_owned());
+            files_controller::post_notice(&message);
+            state
+                .app
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_setup_required(true);
+            notify_page(1);
+        }
+    });
+}
+
+/// Resolve the effective API key: a blank typed value keeps the stored key.
+fn effective_api_key(typed: &str, stored: Option<String>) -> String {
+    if typed.is_empty() {
+        stored.unwrap_or_default()
+    } else {
+        typed.to_owned()
+    }
+}
+
+/// Panel actions recognized by the agent page facade (mirrors `open_panel_for_action`).
+const KNOWN_PANELS: [&str; 5] = [
+    "open_model_panel",
+    "open_tree_panel",
+    "open_tools_panel",
+    "open_skills_panel",
+    "open_settings_panel",
+];
+
+/// Whether a runtime `uiAction` names a known openable panel.
+fn is_known_panel(action: &str) -> bool {
+    KNOWN_PANELS.contains(&action)
+}
+
+/// Read a skill's full text off the UI thread and feed it to the skills panel.
+fn request_skill_content(name: String) {
+    let registry = {
+        let state = state::lock();
+        match state.as_ref() {
+            Some(state) => state.skills.clone(),
+            None => return,
+        }
+    };
+
+    let content = match registry.read_content(&name) {
+        Some(text) => Some((name.clone(), text)),
+        None => Some((name, "未找到该技能内容".to_owned())),
+    };
+
+    let state = state::lock();
+    if let Some(state) = state.as_ref() {
+        state
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_skill_content(content);
+        notify_page(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_api_key_keeps_stored() {
+        assert_eq!(effective_api_key("", Some("secret".into())), "secret");
+        assert_eq!(effective_api_key("", None), "");
+    }
+
+    #[test]
+    fn typed_api_key_wins_over_stored() {
+        assert_eq!(effective_api_key("fresh", Some("stored".into())), "fresh");
+    }
+
+    #[test]
+    fn panel_names_are_known() {
+        for panel in KNOWN_PANELS {
+            assert!(is_known_panel(panel));
+        }
+        assert!(!is_known_panel("open_unknown_panel"));
+        assert!(!is_known_panel(""));
+    }
+
+    #[test]
+    fn provider_setup_carries_action_fields() {
+        let setup = ProviderSetup {
+            name: "openai".into(),
+            api: "openai-chat".into(),
+            base_url: "https://api.example/v1".into(),
+            api_key: "".into(),
+            model_id: "gpt-x".into(),
+        };
+        assert_eq!(setup.name, "openai");
+        assert_eq!(setup.api, "openai-chat");
+        assert_eq!(setup.model_id, "gpt-x");
+        assert!(setup.api_key.is_empty());
+    }
 }
