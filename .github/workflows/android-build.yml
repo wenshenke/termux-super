@@ -188,17 +188,25 @@ jobs:
           BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
           ABI="${{ matrix.abi }}"
           mkdir -p dist
-          shopt -s nullglob
-          candidates=(app/build/outputs/apk/$BUILD_TYPE/**/*"$ABI"*.apk)
-          if [ ${#candidates[@]} -eq 0 ]; then
-            candidates=(app/build/outputs/apk/$BUILD_TYPE/**/*.apk)
-          fi
-          if [ ${#candidates[@]} -eq 0 ]; then
-            echo "No APK found under app/build/outputs/apk/$BUILD_TYPE/" >&2
+          OUT_DIR="app/build/outputs/apk/$BUILD_TYPE"
+          echo "APK output tree:"
+          find "$OUT_DIR" -type f 2>/dev/null || true
+          mapfile -t all_apks < <(find "$OUT_DIR" -type f -name '*.apk' 2>/dev/null | sort)
+          if [ ${#all_apks[@]} -eq 0 ]; then
+            echo "No APK found under $OUT_DIR" >&2
             exit 1
           fi
+          # Prefer an ABI-specific split APK when present, otherwise the universal APK.
+          APK_SRC=""
+          for f in "${all_apks[@]}"; do
+            case "$(basename "$f")" in
+              *"$ABI"*.apk) APK_SRC="$f"; break ;;
+            esac
+          done
+          if [ -z "$APK_SRC" ]; then APK_SRC="${all_apks[0]}"; fi
+          echo "Selected APK: $APK_SRC"
           APK="dist/termux-super-${BUILD_TYPE}-${ABI}-${{ github.run_number }}.apk"
-          cp "${candidates[0]}" "$APK"
+          cp "$APK_SRC" "$APK"
           echo "artifact_name=termux-super-${BUILD_TYPE}-${ABI}-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "artifact_path=$APK" >> "$GITHUB_OUTPUT"
           ls -la dist/
