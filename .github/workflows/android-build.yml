@@ -260,12 +260,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/apks
-          find dist -type f -name '*.apk' -exec cp {} dist/apks/ \;
+          find dist -mindepth 1 -type f -name '*.apk' ! -path 'dist/apks/*' -exec cp {} dist/apks/ \;
           ls -la dist/apks/
 
       - name: Create prerelease and attach APKs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="agent-v0.1.0-m${{ github.run_number }}"
