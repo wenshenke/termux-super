@@ -166,6 +166,12 @@ jobs:
           ls -la dist/
 
       # --- Emulator --------------------------------------------------------
+      - name: JDK 17 (for emulator/sdkmanager tooling)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Enable KVM group perms
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
