@@ -243,4 +243,10 @@
     <!-- Donate Preference -->
     <string name="donate_preference_title">Donate</string>
 
+    <!-- Agent 宿主前台服务 -->
+    <string name="agent_notification_channel_name">Termux Agent</string>
+    <string name="agent_notification_channel_desc">Agent 后台运行状态通知</string>
+    <string name="agent_notification_title">Termux Agent</string>
+    <string name="agent_notification_text">Agent 运行中</string>
+
 </resources>

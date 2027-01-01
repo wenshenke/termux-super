@@ -34,6 +34,7 @@
     <uses-permission android:name="android.permission.DUMP" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
@@ -198,6 +199,26 @@
         <service
             android:name=".app.TermuxService"
             android:exported="false" />
+
+        <!-- Agent 宿主前台服务：不声明 foregroundServiceType（compileSdk 30 不引入新枚举）。 -->
+        <service
+            android:name=".app.agent.AgentHostService"
+            android:exported="false" />
+
+        <!-- 独立浏览器进程 WebView 宿主服务。 -->
+        <service
+            android:name=".app.browser.BrowserService"
+            android:process=":browser"
+            android:exported="false" />
+
+        <!-- 独立浏览器进程全屏浏览界面。 -->
+        <activity
+            android:name=".app.browser.BrowserActivity"
+            android:process=":browser"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|density|screenLayout|keyboard|keyboardHidden|navigation"
+            android:theme="@style/Theme.TermuxActivity.DayNight.NoActionBar" />
 
         <service
             android:name=".app.RunCommandService"

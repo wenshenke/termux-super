@@ -119,6 +119,8 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         runStartForeground();
 
+        com.termux.app.agent.TermuxBridgeApi.attachService(this);
+
         SystemEventReceiver.registerPackageUpdateEvents(this);
     }
 
@@ -178,6 +180,8 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         TermuxShellManager.onAppExit(this);
 
         SystemEventReceiver.unregisterPackageUpdateEvents(this);
+
+        com.termux.app.agent.TermuxBridgeApi.detachService(this);
 
         runStopForeground();
     }

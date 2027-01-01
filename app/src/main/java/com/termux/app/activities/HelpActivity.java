@@ -3,6 +3,7 @@ package com.termux.app.activities;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.ViewGroup;
 import android.webkit.WebSettings;
@@ -13,6 +14,7 @@ import android.widget.RelativeLayout;
 
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.termux.app.browser.BrowserActivity;
 import com.termux.shared.termux.TermuxConstants;
 
 /** Basic embedded browser for viewing help pages. */
@@ -23,6 +25,15 @@ public final class HelpActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // API < 28 系统无 WebView 数据目录后缀 API，主进程不能与 :browser 进程同时持有
+        // WebView（跨进程数据目录锁冲突）。因此低版本把帮助页放到 :browser 进程打开；
+        // 若 BrowserActivity 不可用（如未带 native .so），降级到系统浏览器。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            openHelpInBrowserProcess();
+            finish();
+            return;
+        }
 
         final RelativeLayout progressLayout = new RelativeLayout(this);
         RelativeLayout.LayoutParams lParams = new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -66,9 +77,25 @@ public final class HelpActivity extends AppCompatActivity {
         mWebView.loadUrl(TermuxConstants.TERMUX_WIKI_URL);
     }
 
+    /** 在 :browser 进程打开帮助 Wiki；失败则跳转系统浏览器。 */
+    private void openHelpInBrowserProcess() {
+        try {
+            Intent intent = new Intent(this, BrowserActivity.class);
+            intent.putExtra(BrowserActivity.EXTRA_URL, TermuxConstants.TERMUX_WIKI_URL);
+            startActivity(intent);
+        } catch (Throwable fallback) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(TermuxConstants.TERMUX_WIKI_URL))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (ActivityNotFoundException ignored) {
+                // 无系统浏览器可打开
+            }
+        }
+    }
+
     @Override
     public void onBackPressed() {
-        if (mWebView.canGoBack()) {
+        if (mWebView != null && mWebView.canGoBack()) {
             mWebView.goBack();
         } else {
             super.onBackPressed();

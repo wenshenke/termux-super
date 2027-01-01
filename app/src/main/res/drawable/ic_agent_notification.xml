@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Agent 宿主服务通知小图标：极简四节点线条风格，24dp 栅格。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <path
+        android:pathData="M12,3 L12,8"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.75"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M12,16 L12,21"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.75"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M3,12 L8,12"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.75"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M16,12 L21,12"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.75"
+        android:strokeLineCap="round" />
+
+    <path
+        android:pathData="M12,10.5 m-2.5,0 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0"
+        android:fillColor="#ffffff" />
+</vector>

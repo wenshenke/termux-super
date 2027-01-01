@@ -27,7 +27,13 @@ import android.widget.RelativeLayout;
 import android.widget.Toast;
 
 import com.termux.R;
+import com.termux.app.agent.AgentPageIds;
+import com.termux.app.agent.AgentPagerHostView;
+import com.termux.app.agent.AgentRuntimeHolder;
+import com.termux.app.agent.RustCanvasView;
+import com.termux.app.agent.TermuxBridgeApi;
 import com.termux.app.api.file.FileReceiverActivity;
+import com.termux.app.browser.BrowserBridgeClient;
 import com.termux.app.terminal.TermuxActivityRootView;
 import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
 import com.termux.app.terminal.io.TermuxTerminalExtraKeys;
@@ -175,6 +181,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private float mTerminalToolbarDefaultHeight;
 
+    /** 四屏宿主容器（第 1 槽装入原始终端视图树）。 */
+    private AgentPagerHostView mAgentPagerHost;
+
 
     private static final int CONTEXT_MENU_SELECT_URL_ID = 0;
     private static final int CONTEXT_MENU_SHARE_TRANSCRIPT_ID = 1;
@@ -213,7 +222,27 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         super.onCreate(savedInstanceState);
 
-        setContentView(R.layout.activity_termux);
+        // 后台线程懒加载 Rust 运行时；浏览器桥接客户端持有 Application 上下文。
+        AgentRuntimeHolder.initMainProcess(getApplicationContext());
+        BrowserBridgeClient.init(getApplicationContext());
+
+        // 根视图替换为四屏宿主容器：第 1 槽装入原始终端视图树（保留原 TerminalView、
+        // 会话抽屉、Extra Keys 工具栏等全部原有逻辑），其余三槽为 Rust 自绘画布。
+        mAgentPagerHost = new AgentPagerHostView(this);
+        View terminalRoot = getLayoutInflater().inflate(R.layout.activity_termux, mAgentPagerHost, false);
+        RustCanvasView agentView = new RustCanvasView(this, AgentPageIds.PAGE_AGENT);
+        RustCanvasView filesView = new RustCanvasView(this, AgentPageIds.PAGE_FILES);
+        RustCanvasView browserPanelView = new RustCanvasView(this, AgentPageIds.PAGE_BROWSER_PANEL);
+        mAgentPagerHost.setSlotView(AgentPagerHostView.SLOT_AGENT, agentView);
+        mAgentPagerHost.setSlotView(AgentPagerHostView.SLOT_TERMINAL, terminalRoot);
+        mAgentPagerHost.setSlotView(AgentPagerHostView.SLOT_FILES, filesView);
+        mAgentPagerHost.setSlotView(AgentPagerHostView.SLOT_BROWSER, browserPanelView);
+        // 终端视图即刻挂入宿主，保证后续 findViewById 与原有客户端绑定可用。
+        mAgentPagerHost.addView(terminalRoot);
+        setContentView(mAgentPagerHost);
+
+        mAgentPagerHost.setCurrentItem(shouldOpenTerminal(getIntent())
+            ? AgentPagerHostView.SLOT_TERMINAL : AgentPagerHostView.SLOT_AGENT, false);
 
         // Load termux shared preferences
         // This will also fail if TermuxConstants.TERMUX_PACKAGE_NAME does not equal applicationId
@@ -315,6 +344,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onResume();
 
+        com.termux.app.agent.AgentNativeBridge.nativeOnAppForeground(true);
+        if (mAgentPagerHost != null) mAgentPagerHost.notifyPageAttached(true);
+
         // Check if a crash happened on last run of the app or if a plugin crashed and show a
         // notification with the crash details if it did
         TermuxCrashUtils.notifyAppCrashFromCrashLogFile(this, LOG_TAG);
@@ -331,6 +363,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = false;
+
+        com.termux.app.agent.AgentNativeBridge.nativeOnAppForeground(false);
+        if (mAgentPagerHost != null) mAgentPagerHost.notifyPageAttached(false);
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStop();
@@ -427,6 +462,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Update the {@link TerminalSession} and {@link TerminalEmulator} clients.
         mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
+
+        // 同步当前前台会话到终端桥接层。
+        TerminalSession currentSession = getCurrentSession();
+        TermuxBridgeApi.setForegroundSession(currentSession != null ? currentSession.mHandle : null);
     }
 
     @Override
@@ -447,6 +486,18 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onReloadProperties();
+    }
+
+    /**
+     * 判断启动 Intent 是否明确要求直接打开终端会话。
+     * 普通桌面图标落点第 1 屏 Agent；快捷方式 / RUN_COMMAND / 故障安全会话落点第 2 屏。
+     */
+    private boolean shouldOpenTerminal(Intent intent) {
+        if (intent == null) return false;
+        if (Intent.ACTION_RUN.equals(intent.getAction())) return true;
+        if (intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false)) return true;
+        if (intent.hasExtra(com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_SERVICE.EXTRA_SESSION_ACTION)) return true;
+        return false;
     }
 
 
@@ -875,6 +926,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     public TermuxService getTermuxService() {
         return mTermuxService;
+    }
+
+    /** 取得四屏宿主容器。 */
+    public AgentPagerHostView getAgentPagerHost() {
+        return mAgentPagerHost;
     }
 
     public TerminalView getTerminalView() {
