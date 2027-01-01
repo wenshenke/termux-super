@@ -15,6 +15,7 @@ pub mod event_bus;
 pub mod hooks;
 pub mod models;
 pub mod options;
+pub mod provider_setup;
 pub mod rpc;
 pub mod runtime;
 pub mod slash;
@@ -23,6 +24,7 @@ pub use command_reply::{CommandReply, ReplyError};
 pub use error::RuntimeError;
 pub use models::{registry_from_config, ModelsBackend};
 pub use options::RuntimeOptions;
+pub use provider_setup::ProviderSetup;
 pub use runtime::{AgentRuntime, AgentSessionHandle};
 
 pub use bridge_stubs::{

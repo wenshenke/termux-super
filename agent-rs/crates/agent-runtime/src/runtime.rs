@@ -56,6 +56,13 @@ enum ActorMsg {
         cmd: AgentCommand,
         reply: oneshot::Sender<Reply>,
     },
+    ApplyProviderSetup {
+        setup: crate::provider_setup::ProviderSetup,
+        reply: oneshot::Sender<Reply>,
+    },
+    ReloadModels {
+        reply: oneshot::Sender<Reply>,
+    },
     Snapshot {
         reply: oneshot::Sender<SessionSnapshot>,
     },
@@ -83,6 +90,7 @@ struct ActorState {
     registry: Arc<ToolRegistry>,
     skill_registry: SkillRegistry,
     settings: Settings,
+    config: ConfigStore,
     file_queue: Arc<FileMutationQueue>,
     shell: Arc<dyn ShellRunner>,
     prompt_parts: agent_core::prompt::SystemPromptParts,
@@ -168,6 +176,39 @@ impl AgentSessionHandle {
     /// Mark whether a UI client is attached (gates extension prompts).
     pub fn set_ui_attached(&self, attached: bool) {
         self.inner.ui_attached.store(attached, Ordering::Relaxed);
+    }
+
+    /// Persist the provider setup to auth/models/settings, reload the backend
+    /// and swap the active model provider/model.
+    pub async fn apply_provider_setup(&self, setup: crate::provider_setup::ProviderSetup) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .inner
+            .actor_tx
+            .send(ActorMsg::ApplyProviderSetup { setup, reply: tx })
+            .await
+            .is_err()
+        {
+            return Reply::err("runtime_closed", "runtime is shutting down");
+        }
+        rx.await
+            .unwrap_or_else(|_| Reply::err("runtime_closed", "actor dropped reply"))
+    }
+
+    /// Re-read the config files; rebuild the models backend when changed.
+    pub async fn reload_models(&self) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .inner
+            .actor_tx
+            .send(ActorMsg::ReloadModels { reply: tx })
+            .await
+            .is_err()
+        {
+            return Reply::err("runtime_closed", "runtime is shutting down");
+        }
+        rx.await
+            .unwrap_or_else(|_| Reply::err("runtime_closed", "actor dropped reply"))
     }
 }
 
@@ -269,9 +310,8 @@ fn drop_runtime_off_thread(holder: &RuntimeHolder) {
 }
 
 async fn assemble(options: RuntimeOptions, bus: Arc<EventBus>) -> Result<ActorState, RuntimeError> {
-    let settings = ConfigStore::with_paths(options.paths.clone())?
-        .settings()
-        .clone();
+    let config = ConfigStore::with_paths(options.paths.clone())?;
+    let settings = config.settings().clone();
     let cwd = resolve_cwd(&settings.default_cwd, &options.default_cwd);
     let external_dir = options.external_dir();
     let initial_file = options.initial_session_file.clone();
@@ -466,6 +506,7 @@ async fn assemble(options: RuntimeOptions, bus: Arc<EventBus>) -> Result<ActorSt
         registry: registry_arc,
         skill_registry,
         settings,
+        config,
         file_queue: Arc::new(FileMutationQueue::new()),
         shell: bridges.shell,
         prompt_parts,
@@ -507,6 +548,20 @@ async fn actor_loop(state: Arc<Mutex<ActorState>>, mut rx: mpsc::Receiver<ActorM
         match msg {
             ActorMsg::Command { cmd, reply } => {
                 let outcome = dispatch(&state, cmd).await;
+                let _ = reply.send(outcome);
+            }
+            ActorMsg::ApplyProviderSetup { setup, reply } => {
+                let outcome = match apply_provider_setup(&state, setup).await {
+                    Ok(r) => r,
+                    Err(e) => Reply::err(e.code(), e.to_string()),
+                };
+                let _ = reply.send(outcome);
+            }
+            ActorMsg::ReloadModels { reply } => {
+                let outcome = match reload_models(&state).await {
+                    Ok(r) => r,
+                    Err(e) => Reply::err(e.code(), e.to_string()),
+                };
                 let _ = reply.send(outcome);
             }
             ActorMsg::Snapshot { reply } => {
@@ -592,6 +647,7 @@ fn user_message(text: String, images: Vec<ImageAttachment>) -> AgentMessage {
     }
 }
 
+#[allow(clippy::redundant_closure)]
 async fn start_prompt(
     state: &Arc<Mutex<ActorState>>,
     s: &mut ActorState,
@@ -609,6 +665,32 @@ async fn start_prompt(
     if let Some(dir) = cwd {
         apply_cwd(s, dir)?;
     }
+
+    // Pick up external edits to settings.json / models.json / auth.json before
+    // starting a turn (design 11.2): no restart required after a vim edit.
+    let changed = s
+        .config
+        .reload_if_changed()
+        .map_err(|e| RuntimeError::Store(e))?;
+    if changed {
+        rebuild_backend(s)?;
+    }
+
+    if s.models.resolver.list_models().is_empty() {
+        return Ok(Reply::err_hint(
+            "model_config",
+            "尚未配置可用模型或 API Key",
+            "请在首屏设置卡片填写 provider、base_url、模型与 API Key，或编辑 $HOME/.pi-agent/auth.json",
+        ));
+    }
+    if let Err(e) = s.models.resolver.resolve(&s.provider, &s.model_id).await {
+        return Ok(Reply::err_hint(
+            "model_config",
+            format!("当前模型不可用：{}", e.message),
+            "请在首屏设置卡片或 $HOME/.pi-agent/models.json 中检查 provider 与模型配置",
+        ));
+    }
+
     let msg = user_message(text, images);
     persist_message(s, msg.clone())?;
     spawn_run(state, s, vec![msg], false).await;
@@ -795,6 +877,69 @@ async fn set_model(
     s.bus
         .emit_payload(AgentEventPayload::ModelChanged { provider, model_id });
     Ok(Reply::ok_empty())
+}
+
+/// Rebuild the models backend from the cached [`ConfigStore`] and sync the
+/// active provider/model with the settings defaults.
+fn rebuild_backend(s: &mut ActorState) -> Result<(), RuntimeError> {
+    let backend = crate::models::registry_from_config(&s.config)?;
+    if let Some(provider) = s.config.settings().default_provider.clone() {
+        if !provider.is_empty() {
+            s.provider = provider;
+        }
+    }
+    if let Some(model) = s.config.settings().default_model.clone() {
+        if !model.is_empty() {
+            s.model_id = model;
+        }
+    }
+    s.models = backend;
+    s.settings = s.config.settings().clone();
+    Ok(())
+}
+
+/// Reload config files from disk; rebuild the backend when anything changed.
+#[allow(clippy::redundant_closure)]
+async fn reload_models(state: &Arc<Mutex<ActorState>>) -> Result<Reply, RuntimeError> {
+    let mut s = state.lock().await;
+    let changed = s
+        .config
+        .reload_if_changed()
+        .map_err(|e| RuntimeError::Store(e))?;
+    if changed {
+        rebuild_backend(&mut s)?;
+    }
+    let models: Vec<String> = s
+        .models
+        .resolver
+        .list_models()
+        .into_iter()
+        .map(|m| format!("{}/{}", m.provider, m.model_id))
+        .collect();
+    Ok(Reply::ok(serde_json::json!({
+        "models": models,
+        "defaultProvider": s.provider,
+        "defaultModel": s.model_id,
+    })))
+}
+
+/// Persist the provider setup and swap the active backend.
+async fn apply_provider_setup(
+    state: &Arc<Mutex<ActorState>>,
+    setup: crate::provider_setup::ProviderSetup,
+) -> Result<Reply, RuntimeError> {
+    let mut s = state.lock().await;
+    crate::provider_setup::persist_provider_setup(&s.paths, &setup)?;
+    s.config = ConfigStore::load_from(s.paths.root())?;
+    rebuild_backend(&mut s)?;
+    s.bus.emit_payload(AgentEventPayload::ModelChanged {
+        provider: s.provider.clone(),
+        model_id: s.model_id.clone(),
+    });
+    Ok(Reply::ok(serde_json::json!({
+        "provider": s.provider,
+        "modelId": s.model_id,
+    })))
 }
 
 fn set_thinking(s: &mut ActorState, level: ThinkingLevel) -> Result<Reply, RuntimeError> {
