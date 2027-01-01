@@ -76,7 +76,7 @@ jobs:
       # sdkmanager runs on the runner's JDK 17; Gradle itself runs on JDK 11
       # (Gradle 7.2 / AGP 4.2.2). The two do not conflict.
       - name: JDK 17 (for sdkmanager)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -93,7 +93,7 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: JDK 11 (for Gradle)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '11'
