@@ -136,31 +136,37 @@ impl UiApp {
 
     /// Render one page surface.
     ///
-    /// * `width` / `height` — surface size in dp.
-    /// * `density` — physical pixels per dp (retained for touch conversion;
-    ///   the frame buffer is 1 dp = 1 buffer pixel, matching ui-core).
+    /// * `width_px` / `height_px` — surface size in **physical pixels** (the
+    ///   host bitmap dimensions).
+    /// * `density` — physical pixels per dp; logical layout is performed in dp
+    ///   with `logical = physical / density`, and every geometric / text
+    ///   quantity is scaled back to physical pixels at rasterization.
     /// * `time_ms` — current clock in milliseconds.
     ///
     /// The returned [`RenderResult`] exposes the RGBA8 premultiplied frame
-    /// buffer, action list and any native embed rectangles.
+    /// buffer at physical-pixel resolution; its `size` and `native_rects` are
+    /// in dp.
     pub fn render_page(
         &mut self,
         page_id: i32,
-        width: u32,
-        height: u32,
-        _density: f32,
+        width_px: u32,
+        height_px: u32,
+        density: f32,
         time_ms: u64,
     ) -> RenderResult<'_> {
-        let width = width.max(1);
-        let height = height.max(1);
-        if self.canvas.width() != width || self.canvas.height() != height {
-            let _ = self.canvas.resize(width, height);
+        let width_px = width_px.max(1);
+        let height_px = height_px.max(1);
+        let density = density.max(1.0);
+        if self.canvas.width() != width_px || self.canvas.height() != height_px {
+            let _ = self.canvas.resize(width_px, height_px);
         }
-        self.last_size = Size::new(width as f32, height as f32);
+        let dp_w = width_px as f32 / density;
+        let dp_h = height_px as f32 / density;
+        self.last_size = Size::new(dp_w, dp_h);
         self.agent.set_now_ms(time_ms);
         self.agent.advance_toasts(16);
 
-        let bounds = make_rect(0.0, 0.0, width as f32, height as f32);
+        let bounds = make_rect(0.0, 0.0, dp_w, dp_h);
         let mut actions = Vec::new();
         let mut native_rects = Vec::new();
 
@@ -172,6 +178,7 @@ impl UiApp {
                 fonts: &mut self.fonts,
                 bounds,
                 now_ms: time_ms,
+                scale: density,
             };
             match page_id {
                 PAGE_AGENT => agent::view::draw_page(&mut self.agent, &mut ctx, &mut actions),
@@ -199,7 +206,7 @@ impl UiApp {
             page_id,
             PAGE_BROWSER_FULLSCREEN_TOP | PAGE_BROWSER_FULLSCREEN_BOTTOM
         ) {
-            native_rects.push(self.browser_webview_rect(width, height));
+            native_rects.push(self.browser_webview_rect(dp_w, dp_h));
         }
 
         let needs_redraw =
@@ -420,12 +427,12 @@ impl UiApp {
     /// Rectangle (dp) the host must mount the WebView into, between the fullscreen
     /// browser top and bottom chrome bars. WebView scroll offset remains owned by
     /// the host WebView; this layer only reports the chrome-bounded content rect.
-    pub fn browser_webview_rect(&self, width: u32, height: u32) -> Rect {
+    pub fn browser_webview_rect(&self, width_dp: f32, height_dp: f32) -> Rect {
         make_rect(
             0.0,
             BROWSER_TOP_BAR_H,
-            width as f32,
-            (height as f32 - BROWSER_BOTTOM_BAR_H).max(BROWSER_TOP_BAR_H),
+            width_dp,
+            (height_dp - BROWSER_BOTTOM_BAR_H).max(BROWSER_TOP_BAR_H),
         )
     }
 

@@ -276,7 +276,7 @@ fn draw_status_strip(page: &AgentPage, ctx: &mut Ctx, bounds: Rect, top_h: f32) 
 // ---------------------------------------------------------------------------
 
 fn draw_messages(page: &mut AgentPage, ctx: &mut Ctx, rect: Rect, _actions: &mut Vec<UiAction>) {
-    ctx.canvas.push_clip(rect);
+    ctx.push_clip(rect);
     let scroll = page.scroll().offset;
     let mut y = rect.y + scroll;
     let max_w = rect.width - ctx.spacing(4) * 2.0;
@@ -313,7 +313,7 @@ fn draw_messages(page: &mut AgentPage, ctx: &mut Ctx, rect: Rect, _actions: &mut
         };
         y += row_h + ctx.spacing(2);
     }
-    ctx.canvas.pop_clip();
+    ctx.pop_clip();
 }
 
 fn draw_user_row(ctx: &mut Ctx, row: &UserRow, x: f32, y: f32, max_w: f32) -> f32 {
@@ -588,7 +588,7 @@ fn draw_code_block(ctx: &mut Ctx, language: &str, code: &str, x: f32, y: f32, ma
         );
         cy += header_h;
     }
-    ctx.canvas.push_clip(boxed);
+    ctx.push_clip(boxed);
     for line in visible {
         ctx.draw_text(
             line,
@@ -601,7 +601,7 @@ fn draw_code_block(ctx: &mut Ctx, language: &str, code: &str, x: f32, y: f32, ma
         );
         cy += line_h;
     }
-    ctx.canvas.pop_clip();
+    ctx.pop_clip();
     boxed.height
 }
 
@@ -639,10 +639,10 @@ fn draw_tool_card(
     );
 
     let dot_center = (header.x + 16.0, header.center().y);
-    ctx.canvas.fill_circle(
+    ctx.fill_circle(
         ui_core::Point::new(dot_center.0, dot_center.1),
         5.0,
-        &ui_core::Paint::solid(status_color),
+        status_color,
     );
 
     let title_style = ctx.aux_style();
@@ -753,7 +753,7 @@ fn draw_card_body(
             max_w - 24.0,
             WrapMode::Word,
         );
-        ctx.canvas.push_clip(body_box);
+        ctx.push_clip(body_box);
         ctx.draw_text(
             &summary.body,
             body_box.x + 12.0,
@@ -763,7 +763,7 @@ fn draw_card_body(
             body_box.width - 24.0,
             WrapMode::Word,
         );
-        ctx.canvas.pop_clip();
+        ctx.pop_clip();
         cy += size.height;
     }
 

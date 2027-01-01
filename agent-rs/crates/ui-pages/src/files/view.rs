@@ -140,7 +140,7 @@ fn draw_quick_links(page: &mut FilesPage, ctx: &mut Ctx, rect: &Rect) {
 
 fn draw_pane(page: &mut FilesPage, ctx: &mut Ctx, pane_index: usize, rect: Rect) {
     ctx.fill(rect, ctx.theme.colors.bg);
-    ctx.canvas.push_clip(rect);
+    ctx.push_clip(rect);
 
     let pane = page.pane(pane_index).cloned();
     let entries: Vec<FileEntry> = pane.as_ref().map(|p| p.entries.clone()).unwrap_or_default();
@@ -264,7 +264,7 @@ fn draw_pane(page: &mut FilesPage, ctx: &mut Ctx, pane_index: usize, rect: Rect)
             WrapMode::Word,
         );
     }
-    ctx.canvas.pop_clip();
+    ctx.pop_clip();
 }
 
 fn draw_action_bar(page: &mut FilesPage, ctx: &mut Ctx, bar: &Rect) {

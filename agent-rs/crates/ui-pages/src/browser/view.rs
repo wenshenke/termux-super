@@ -94,7 +94,7 @@ pub fn draw_panel(page: &mut BrowserPanelPage, ctx: &mut Ctx) {
         bounds.right(),
         bounds.bottom() - bottom_h,
     );
-    ctx.canvas.push_clip(list);
+    ctx.push_clip(list);
     let mut y = list.y + ctx.spacing(2);
     for (i, tab) in tabs.iter().enumerate() {
         let card_h = 84.0;
@@ -148,10 +148,10 @@ pub fn draw_panel(page: &mut BrowserPanelPage, ctx: &mut Ctx) {
             WrapMode::None,
         );
         if tab.agent_controlled {
-            ctx.canvas.fill_circle(
+            ctx.fill_circle(
                 ui_core::Point::new(thumb.right() + 18.0, card.y + 58.0),
                 4.0,
-                &ui_core::Paint::solid(ctx.theme.colors.accent),
+                ctx.theme.colors.accent,
             );
             ctx.draw_text(
                 "Agent",
@@ -175,7 +175,7 @@ pub fn draw_panel(page: &mut BrowserPanelPage, ctx: &mut Ctx) {
         page.add_hit(card, BrowserHit::OpenTab(i));
         y += card_h + ctx.spacing(2);
     }
-    ctx.canvas.pop_clip();
+    ctx.pop_clip();
 
     if tabs.is_empty() {
         let hint = "暂无打开的标签页";
