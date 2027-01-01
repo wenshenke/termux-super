@@ -3,6 +3,7 @@ name = "file-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Pure-Rust file manager engine for the Termux Agent file manager screen: filesystem operations, privilege channels, archives, text/HEX editors, SQLite viewer and the APK/development toolchain runner."
 
 [dependencies]
 bridge-api = { workspace = true }
@@ -12,7 +13,7 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-zip = { workspace = true }
+zip = { workspace = true, features = ["aes-crypto"] }
 sevenz-rust = { workspace = true }
 rusqlite = { workspace = true }
 encoding_rs = { workspace = true }
@@ -24,6 +25,7 @@ tracing = { workspace = true }
 libc = { workspace = true }
 walkdir = { workspace = true }
 base64 = { workspace = true }
-
-[dev-dependencies]
+regex = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }

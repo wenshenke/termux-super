@@ -7,8 +7,6 @@ default-members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-authors = ["Termux Agent contributors"]
-repository = "https://github.com/wenshenke/termux-super"
 
 [workspace.dependencies]
 # ---- internal crates (layered DAG, see docs/ARCHITECTURE.md) ----
@@ -49,6 +47,9 @@ walkdir = "2"
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = "0.12"
+regex = "1"
+sha1 = "0.10"
+sha2 = "0.10"
 
 # file-engine
 zip = { version = "2", default-features = false, features = ["deflate"] }
