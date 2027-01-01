@@ -190,3 +190,19 @@ impl std::fmt::Debug for ToolRegistry {
             .finish()
     }
 }
+
+pub mod bash;
+pub mod edit;
+pub mod read;
+pub mod write;
+
+/// The four built-in core tools: `bash`, `read`, `edit`, `write`.
+/// All are `exposure=Core` and active by default (design 6.1).
+pub fn core_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(bash::BashTool),
+        Arc::new(read::ReadTool),
+        Arc::new(edit::EditTool),
+        Arc::new(write::WriteTool),
+    ]
+}

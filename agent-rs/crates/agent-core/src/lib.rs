@@ -4,7 +4,7 @@
 //! - two-level loop with steering / follow-up queues (`agent_loop`)
 //! - message model & tool scheduling with per-file mutation locks
 //! - tool registry, `Tool` trait, `declare_tool_changes` incremental declarations
-//! - the 5 default tools: `bash`, `read`, `edit`, `write`, `tool_search`
+//! - the 4 default tools: `bash`, `read`, `edit`, `write`
 //! - provider-agnostic `ModelClient` / `ModelResolver` traits (no HTTP here)
 //!
 //! Dependency rules (design 3.5): this crate must never depend on
@@ -16,13 +16,23 @@
 //! the other workspace crates. The owning agent may add items, never break
 //! these signatures.
 
+pub mod accumulator;
 pub mod agent_loop;
 pub mod context;
+pub mod convert;
+pub mod declarations;
+pub mod events;
 pub mod file_queue;
 pub mod hooks;
 pub mod model;
 pub mod prompt;
+pub mod queue;
+pub mod schema;
+pub mod shell;
 pub mod tools;
+
+/// Re-exported so internal modules can refer to `crate::agent_protocol::...`.
+pub use agent_protocol;
 
 pub use agent_loop::{run_agent_loop, run_agent_loop_continue, AgentLoopOutcome};
 pub use context::{
@@ -41,7 +51,17 @@ pub use prompt::{
     compose_system_prompt, compose_system_prompt_for_tools, default_prompt_parts,
     SystemPromptParts, DEFAULT_BASE_PROMPT,
 };
+pub use queue::{AgentQueues, QueueMode};
+pub use schema::validate as validate_arguments;
 pub use tools::{
     BashSettings, RegistryError, Tool, ToolContext, ToolInvocation, ToolRegistry, ToolUpdate,
     UpdateEmitter,
 };
+
+#[cfg(unix)]
+pub use shell::LocalShellRunner;
+
+pub use accumulator::OutputAccumulator;
+pub use convert::{build_tools, convert_to_llm};
+pub use declarations::declare_tool_changes;
+pub use tools::core_tools;
