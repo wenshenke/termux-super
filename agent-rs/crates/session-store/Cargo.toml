@@ -5,15 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-agent-core = { workspace = true }
 agent-protocol = { workspace = true }
-tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+walkdir = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
