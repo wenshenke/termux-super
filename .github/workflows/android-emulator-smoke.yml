@@ -150,7 +150,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist smoke-out
-          APK_SRC="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          find app/build/outputs/apk/debug -type f -name '*.apk' | sort
+          APK_SRC="$(find app/build/outputs/apk/debug -type f -name '*x86_64*.apk' | sort | head -n 1)"
+          if [ -z "$APK_SRC" ]; then
+            APK_SRC="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          fi
           if [ -z "$APK_SRC" ]; then
             echo "No debug APK produced" >&2
             exit 1
