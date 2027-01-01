@@ -1,0 +1,52 @@
+name: Cargo test & clippy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/cargo-test.yml'
+  pull_request:
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/cargo-test.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust tests and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust stable toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: cargo test
+        working-directory: agent-rs
+        run: cargo test --workspace --exclude android-shell
+
+      - name: cargo clippy (deny warnings)
+        working-directory: agent-rs
+        run: cargo clippy --workspace --exclude android-shell --all-targets -- -D warnings

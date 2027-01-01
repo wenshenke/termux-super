@@ -1,0 +1,34 @@
+// CI-only Gradle init script (passed via `-I scripts/release-signing.gradle`).
+//
+// Configures the release build's signing configuration without touching the
+// project's app/build.gradle:
+//
+//   * If `USE_RELEASE_SIGNING=1` is set (the release keystore was provided
+//     through GitHub Secrets and decoded to `app/release-release.jks`), the
+//     release build signs with that keystore.
+//   * Otherwise the release build falls back to the bundled public debug
+//     test key so the produced APK stays installable. The build log states
+//     this fallback explicitly.
+//
+// Secrets are injected as environment variables by the workflow step; they
+// are never written into the repository.
+
+allprojects {
+    afterEvaluate { project ->
+        if (project.plugins.hasPlugin('com.android.application')) {
+            def android = project.android
+            if (System.getenv('USE_RELEASE_SIGNING') == '1') {
+                android.signingConfigs.create('releaseCi') {
+                    storeFile = project.file('release-release.jks')
+                    storePassword = System.getenv('RELEASE_STORE_PASSWORD')
+                    keyAlias = System.getenv('RELEASE_KEY_ALIAS')
+                    keyPassword = System.getenv('RELEASE_KEY_PASSWORD')
+                }
+                android.buildTypes.release.signingConfig = android.signingConfigs.releaseCi
+            } else {
+                logger.lifecycle('[signing] No release keystore configured: release build falls back to the bundled public debug test key.')
+                android.buildTypes.release.signingConfig = android.signingConfigs.debug
+            }
+        }
+    }
+}

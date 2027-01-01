@@ -1,0 +1,220 @@
+name: Android build
+
+# Heavy Android / Rust cross compilation runs on the GitHub runner.
+# Debug APKs are uploaded as Actions artifacts (2-day retention); APKs for
+# installation are attached to a GitHub prerelease when requested.
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: Target ABI
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - all
+      build_type:
+        description: Build type
+        type: choice
+        default: debug
+        options:
+          - debug
+          - release
+      create_release:
+        description: Attach the APK(s) to a prerelease GitHub Release
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'agent-rs/**'
+      - 'terminal-emulator/**'
+      - 'terminal-view/**'
+      - 'termux-shared/**'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/android-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  NDK_VERSION: 22.1.7171670
+  # Android API level aligned with minSdk 24.
+  ANDROID_API: 24
+
+jobs:
+  build:
+    name: Build (${{ matrix.abi }}, ${{ inputs.build_type || 'debug' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: ${{ github.event_name == 'workflow_dispatch' && inputs.abi == 'all' && fromJSON('["arm64-v8a","armeabi-v7a","x86_64"]') || fromJSON(format('["{0}"]', github.event_name == 'workflow_dispatch' && inputs.abi || 'arm64-v8a')) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # --- Android SDK -----------------------------------------------------
+      # sdkmanager runs on the runner's JDK 17; Gradle itself runs on JDK 11
+      # (Gradle 7.2 / AGP 4.2.2). The two do not conflict.
+      - name: JDK 17 (for sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept SDK licenses and install required components
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platforms;android-30" \
+            "build-tools;30.0.3" \
+            "platform-tools" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: JDK 11 (for Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      # --- Rust ------------------------------------------------------------
+      - name: Resolve ABI to Rust target triple
+        id: abi
+        run: |
+          case "${{ matrix.abi }}" in
+            arm64-v8a)   echo "triple=aarch64-linux-android" >> "$GITHUB_ENV" ;;
+            armeabi-v7a) echo "triple=armv7-linux-androideabi" >> "$GITHUB_ENV" ;;
+            x86_64)      echo "triple=x86_64-linux-android" >> "$GITHUB_ENV" ;;
+            *) echo "Unknown ABI: ${{ matrix.abi }}" >&2; exit 2 ;;
+          esac
+
+      - name: Rust stable toolchain and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.triple }}
+
+      - name: Cache Rust registry, git sources and target dir (per ABI)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-${{ matrix.abi }}-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.abi }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build agent native library (skipped automatically if stub)
+        run: bash scripts/build-agent-so.sh "${{ matrix.abi }}"
+
+      # --- Signing ---------------------------------------------------------
+      - name: Configure release signing (optional)
+        if: ${{ (inputs.build_type || 'debug') == 'release' }}
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}" ]; then
+            echo "USE_RELEASE_SIGNING=1" >> "$GITHUB_ENV"
+            printf '%s' "${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}" | base64 -d > app/release-release.jks
+            echo "Release keystore decoded from GitHub Secrets."
+          else
+            echo "No release keystore secret configured: release build falls back to the bundled public debug test key."
+          fi
+
+      # --- Gradle ----------------------------------------------------------
+      - name: Assemble APK
+        run: scripts/build-apk.sh "${{ inputs.build_type || 'debug' }}" "${{ matrix.abi }}"
+
+      - name: Stage APK with a clear artifact name
+        id: stage
+        run: |
+          set -euo pipefail
+          BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
+          ABI="${{ matrix.abi }}"
+          mkdir -p dist
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/$BUILD_TYPE/**/*"$ABI"*.apk)
+          if [ ${#candidates[@]} -eq 0 ]; then
+            candidates=(app/build/outputs/apk/$BUILD_TYPE/**/*.apk)
+          fi
+          if [ ${#candidates[@]} -eq 0 ]; then
+            echo "No APK found under app/build/outputs/apk/$BUILD_TYPE/" >&2
+            exit 1
+          fi
+          APK="dist/termux-super-${BUILD_TYPE}-${ABI}-${{ github.run_number }}.apk"
+          cp "${candidates[0]}" "$APK"
+          echo "artifact_name=termux-super-${BUILD_TYPE}-${ABI}-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "artifact_path=$APK" >> "$GITHUB_OUTPUT"
+          ls -la dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: dist/*.apk
+          retention-days: 2
+
+  release:
+    name: Attach APK(s) to prerelease
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Flatten downloaded APKs
+        run: |
+          set -euo pipefail
+          mkdir -p dist/apks
+          find dist -type f -name '*.apk' -exec cp {} dist/apks/ \;
+          ls -la dist/apks/
+
+      - name: Create prerelease and attach APKs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="agent-v0.1.0-m${{ github.run_number }}"
+          gh release create "$TAG" dist/apks/*.apk \
+            --prerelease \
+            --title "$TAG" \
+            --notes "Automated build artifact. Install only after backing up and uninstalling any existing Termux installation."

@@ -67,3 +67,13 @@ TermuxAgent-DESIGN.md
 *.aab
 *.so
 !app/src/main/jni/*.so
+
+# Other private key / signing material (never commit)
+*.pem
+*.p12
+*.p7b
+*.p7s
+*.pfx
+secrets/
+# Keystore decoded by CI from Secrets (never present locally in the repo)
+app/release-release.jks

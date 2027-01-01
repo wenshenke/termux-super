@@ -1,0 +1,88 @@
+name: Audit
+
+# Second defense line: full-tree repository audit + full-history secret scan
+# + Rust format check. Runs before any build or release workflow.
+# The local pre-commit hook (.githooks/pre-commit) is the first line.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-audit:
+    name: Repository hygiene & secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run repository audit gate
+        run: bash scripts/audit_repo.sh
+
+  gitleaks:
+    name: Gitleaks full-history scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned release binary)
+        env:
+          GITLEAKS_VERSION: 8.18.4
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          chmod +x /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan entire git history
+        run: gitleaks detect --source . --redact --exit-code 1 --no-banner
+
+  rust-fmt:
+    name: Rust formatting check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - id: detect
+        name: Detect non-stub Rust source
+        run: |
+          set -euo pipefail
+          has_code=0
+          while IFS= read -r f; do
+            if grep -vE '^\s*(//|//!|///|#!|\s*$)' "$f" | grep -q .; then
+              has_code=1
+              break
+            fi
+          done < <(find agent-rs -name '*.rs' -not -path '*/target/*')
+          echo "has_code=$has_code" >> "$GITHUB_OUTPUT"
+
+      - name: Rust stable toolchain (rustfmt)
+        if: steps.detect.outputs.has_code == '1'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: cargo fmt --check
+        if: steps.detect.outputs.has_code == '1'
+        working-directory: agent-rs
+        run: cargo fmt --all -- --check
