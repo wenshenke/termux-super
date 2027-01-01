@@ -440,16 +440,18 @@ public final class BrowserService extends Service {
         long perStepTimeoutMs = args.optLong("timeoutMsPerStep", DEFAULT_TIMEOUT_MS);
         final long stepTimeout = perStepTimeoutMs <= 0 ? DEFAULT_TIMEOUT_MS : perStepTimeoutMs;
 
+        final JSONArray actSteps = actions;
         markAgentActive(tab, true);
         final JSONArray results = new JSONArray();
-        final String[] errorStep = {null};
+        final int[] errorStep = {-1};
         final String[] errorMessage = {null};
         final boolean[] failed = {false};
 
         try {
             mActExecutor.submit(() -> {
-                for (int i = 0; i < actions.length(); i++) {
-                    JSONObject step = actions.optJSONObject(i);
+                for (int i = 0; i < actSteps.length(); i++) {
+                    JSONObject step = actSteps.optJSONObject(i);
+                    String stepAction = step == null ? "" : step.optString("action", step.optString("type", ""));
                     String stepJson;
                     try {
                         stepJson = step == null
@@ -460,15 +462,27 @@ public final class BrowserService extends Service {
                         stepJson = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\""
                             + BrowserStepCodec.escape(t.getMessage()) + "\"}}";
                     }
-                    synchronized (results) {
-                        results.put(stepJson);
-                    }
                     JSONObject obj = parseStepResult(stepJson);
-                    if (obj != null && !obj.optBoolean("ok", true)) {
-                        failed[0] = true;
-                        errorStep[0] = String.valueOf(i);
-                        JSONObject err = obj.optJSONObject("error");
-                        errorMessage[0] = err != null ? err.optString("message", "步骤失败") : "步骤失败";
+                    boolean ok = obj == null || obj.optBoolean("ok", true);
+                    JSONObject record = new JSONObject();
+                    try {
+                        record.put("stepIndex", i);
+                        record.put("action", stepAction);
+                        record.put("success", ok);
+                        if (!ok) {
+                            JSONObject err = obj == null ? null : obj.optJSONObject("error");
+                            String message = err != null ? err.optString("message", "步骤失败") : "步骤失败";
+                            record.put("message", message);
+                            failed[0] = true;
+                            errorStep[0] = i;
+                            errorMessage[0] = message;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    synchronized (results) {
+                        results.put(record);
+                    }
+                    if (!ok) {
                         break;
                     }
                 }
@@ -476,7 +490,7 @@ public final class BrowserService extends Service {
         } catch (Throwable t) {
             Logger.logStackTraceWithMessage(LOG_TAG, "act sequence failed", t);
             failed[0] = true;
-            if (errorStep[0] == null) errorStep[0] = "0";
+            if (errorStep[0] < 0) errorStep[0] = 0;
             if (errorMessage[0] == null) {
                 errorMessage[0] = "act 执行超时或中断: " + t.getMessage();
             }
@@ -487,14 +501,16 @@ public final class BrowserService extends Service {
         JSONObject data = new JSONObject();
         try {
             synchronized (results) {
-                data.put("completed_steps", results.length());
+                data.put("completedSteps", results.length());
                 data.put("results", results);
             }
             data.put("page_url", tab.url);
             data.put("page_title", tab.title);
+            data.put("pageUrl", tab.url);
+            data.put("pageTitle", tab.title);
             if (failed[0]) {
-                data.put("error_step", errorStep[0]);
-                data.put("error_message", errorMessage[0]);
+                data.put("errorStep", errorStep[0] < 0 ? 0 : errorStep[0]);
+                data.put("errorMessage", errorMessage[0]);
             }
         } catch (Exception ignored) {
         }
