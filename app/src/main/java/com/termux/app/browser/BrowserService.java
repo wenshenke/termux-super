@@ -1,7 +1,6 @@
 package com.termux.app.browser;
 
 import android.app.Service;
-import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -10,12 +9,14 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
+import android.view.KeyEvent;
+import android.view.ViewGroup;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
-import android.view.ViewGroup;
 
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
@@ -24,12 +25,16 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,8 +42,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code :browser} 进程内的 WebView 宿主服务（冻结契约 F）。
  * <p>
  * 持有 WebView 标签池、方法分发、事件回调、闲置回收与快照持久化。
- * 所有 WebView 操作都在主线程执行；Binder {@link #call} 在 binder 线程把任务投递到
- * 主线程后阻塞等待结果。
+ * 所有 WebView 操作都在主线程执行；普通 Binder {@link #call} 在 binder 线程把任务
+ * 投递到主线程后阻塞等待结果，`act` 批量序列在专用执行线程顺序跑、步骤内再跳转主线程。
  * <p>
  * 限制：后台无可见 Window 时 WebView 的 GPU 渲染 / {@code draw(Canvas)} 可能不可用，
  * 截图在视图尺寸为 0 或绘制失败时返回 {@code webview_error}。
@@ -69,6 +74,7 @@ public final class BrowserService extends Service {
     private volatile int mIdleTimeoutMinutes = 10;
     private volatile String mCustomUserAgent = "";
     private final Runnable mIdleRunnable = this::handleIdleTimeout;
+    private final ExecutorService mActExecutor = Executors.newSingleThreadExecutor();
 
     @Override
     public void onCreate() {
@@ -80,6 +86,7 @@ public final class BrowserService extends Service {
             WebView.setDataDirectorySuffix("browser");
         }
         applyWebContentsDebugging();
+        restoreSnapshot();
         Logger.logDebug(LOG_TAG, "BrowserService created in process " + Process.myPid());
     }
 
@@ -222,13 +229,49 @@ public final class BrowserService extends Service {
     }
 
     private BrowserTab createTab(String url) {
+        return createTabWithId(UUID.randomUUID().toString(), url);
+    }
+
+    private BrowserTab createTabWithId(String tabId, String url) {
         WebView webView = createConfiguredWebView();
-        BrowserTab tab = new BrowserTab(UUID.randomUUID().toString(), webView, url);
+        BrowserTab tab = new BrowserTab(tabId, webView, url);
         attachWebView(tab);
         webView.loadUrl(url);
         mTabs.put(tab.tabId, tab);
         mActiveTabId = tab.tabId;
         return tab;
+    }
+
+    /** 启动时恢复上次闲置销毁前保存的标签快照（仅后台重建，不拉起界面）。 */
+    private void restoreSnapshot() {
+        try {
+            File dir = new File(getFilesDir(), "browser");
+            File snapshot = new File(dir, "tabs_snapshot.json");
+            if (!snapshot.exists()) return;
+            FileInputStream fis = new FileInputStream(snapshot);
+            byte[] bytes = new byte[(int) snapshot.length()];
+            int read = 0;
+            while (read < bytes.length) {
+                int n = fis.read(bytes, read, bytes.length - read);
+                if (n < 0) break;
+                read += n;
+            }
+            fis.close();
+            JSONArray array = new JSONArray(new String(bytes, 0, read, "UTF-8"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject item = array.optJSONObject(i);
+                if (item == null) continue;
+                String tabId = item.optString("tabId", "");
+                String url = item.optString("url", "about:blank");
+                if (tabId.isEmpty()) continue;
+                BrowserTab tab = createTabWithId(tabId, url);
+                if (item.has("title")) {
+                    tab.title = item.optString("title", "");
+                }
+            }
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "restore browser snapshot failed", t);
+        }
     }
 
     private String cmdTabsList() {
@@ -292,14 +335,12 @@ public final class BrowserService extends Service {
         BrowserTab tab = resolveTab(args);
         if (tab == null) return noSuchTab();
         String action = args.optString("action", "");
-        boolean canGoBack = tab.webView.canGoBack();
-        boolean canGoForward = tab.webView.canGoForward();
         switch (action) {
             case "back":
-                if (canGoBack) tab.webView.goBack();
+                if (tab.webView.canGoBack()) tab.webView.goBack();
                 break;
             case "forward":
-                if (canGoForward) tab.webView.goForward();
+                if (tab.webView.canGoForward()) tab.webView.goForward();
                 break;
             case "reload":
                 tab.webView.reload();
@@ -322,6 +363,8 @@ public final class BrowserService extends Service {
             data.put("ok", true);
             data.put("canGoBack", tab.webView.canGoBack());
             data.put("canGoForward", tab.webView.canGoForward());
+            data.put("url", tab.webView.getUrl() != null ? tab.webView.getUrl() : tab.url);
+            data.put("title", tab.webView.getTitle() != null ? tab.webView.getTitle() : tab.title);
         } catch (Exception ignored) {
         }
         return okData(data);
@@ -394,43 +437,71 @@ public final class BrowserService extends Service {
         if (tab == null) return noSuchTab();
         JSONArray actions = args.optJSONArray("actions");
         if (actions == null) actions = new JSONArray();
+        long perStepTimeoutMs = args.optLong("timeoutMsPerStep", DEFAULT_TIMEOUT_MS);
+        final long stepTimeout = perStepTimeoutMs <= 0 ? DEFAULT_TIMEOUT_MS : perStepTimeoutMs;
 
         markAgentActive(tab, true);
-        JSONArray results = new JSONArray();
-        int completed = 0;
-        String errorStep = null;
-        for (int i = 0; i < actions.length(); i++) {
-            JSONObject step = actions.optJSONObject(i);
-            if (step == null) continue;
-            String stepResult = executeActStep(tab, step);
-            results.put(stepResult);
-            completed++;
-            if (stepResult.startsWith("{")) {
-                try {
-                    JSONObject obj = new JSONObject(stepResult);
-                    if (!obj.optBoolean("ok", true)) {
-                        errorStep = step.toString();
+        final JSONArray results = new JSONArray();
+        final String[] errorStep = {null};
+        final String[] errorMessage = {null};
+        final boolean[] failed = {false};
+
+        try {
+            mActExecutor.submit(() -> {
+                for (int i = 0; i < actions.length(); i++) {
+                    JSONObject step = actions.optJSONObject(i);
+                    String stepJson;
+                    try {
+                        stepJson = step == null
+                            ? "{\"ok\":false,\"error\":{\"code\":\"bad_args\",\"message\":\"空动作步骤\"}}"
+                            : executeActStep(tab, step, stepTimeout);
+                    } catch (Throwable t) {
+                        Logger.logStackTraceWithMessage(LOG_TAG, "act step " + i + " failed", t);
+                        stepJson = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\""
+                            + BrowserStepCodec.escape(t.getMessage()) + "\"}}";
+                    }
+                    synchronized (results) {
+                        results.put(stepJson);
+                    }
+                    JSONObject obj = parseStepResult(stepJson);
+                    if (obj != null && !obj.optBoolean("ok", true)) {
+                        failed[0] = true;
+                        errorStep[0] = String.valueOf(i);
+                        JSONObject err = obj.optJSONObject("error");
+                        errorMessage[0] = err != null ? err.optString("message", "步骤失败") : "步骤失败";
                         break;
                     }
-                } catch (Exception ignored) {
                 }
+            }).get(LONG_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "act sequence failed", t);
+            failed[0] = true;
+            if (errorStep[0] == null) errorStep[0] = "0";
+            if (errorMessage[0] == null) {
+                errorMessage[0] = "act 执行超时或中断: " + t.getMessage();
             }
+        } finally {
+            markAgentActive(tab, false);
         }
-        markAgentActive(tab, false);
 
         JSONObject data = new JSONObject();
         try {
-            data.put("completed_steps", completed);
-            data.put("results", results);
+            synchronized (results) {
+                data.put("completed_steps", results.length());
+                data.put("results", results);
+            }
             data.put("page_url", tab.url);
             data.put("page_title", tab.title);
-            if (errorStep != null) data.put("error_step", errorStep);
+            if (failed[0]) {
+                data.put("error_step", errorStep[0]);
+                data.put("error_message", errorMessage[0]);
+            }
         } catch (Exception ignored) {
         }
         return okData(data);
     }
 
-    private String executeActStep(BrowserTab tab, JSONObject step) {
+    private String executeActStep(BrowserTab tab, JSONObject step, long stepTimeout) {
         String type = step.optString("action", step.optString("type", ""));
         String js;
         switch (type) {
@@ -438,39 +509,166 @@ public final class BrowserService extends Service {
                 String selector = step.optString("selector", "");
                 String text = step.optString("text", "");
                 js = "(function(){var el=null;"
-                    + (selector.isEmpty() ? "" : "el=document.querySelector(\"" + jsEscape(selector) + "\");")
+                    + (selector.isEmpty() ? "" : "el=document.querySelector(\"" + BrowserStepCodec.escape(selector) + "\");")
                     + (text.isEmpty() ? "" : "if(!el){var all=document.querySelectorAll('a,button,[role=button],input');"
-                        + "for(var i=0;i<all.length;i++){if((all[i].textContent||'').indexOf(\"" + jsEscape(text) + "\")>=0){el=all[i];break;}}}")
+                        + "for(var i=0;i<all.length;i++){if((all[i].textContent||'').indexOf(\"" + BrowserStepCodec.escape(text) + "\")>=0){el=all[i];break;}}}")
                     + "if(el){el.click();return JSON.stringify({ok:true});}return JSON.stringify({ok:false,error:'no_element'});})()";
                 break;
             }
             case "fill": {
                 String selector = step.optString("selector", "");
                 String value = step.optString("value", "");
-                js = "(()=>{var el=document.querySelector(\"" + jsEscape(selector) + "\");if(!el)return JSON.stringify({ok:false,error:'no_element'});var setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value');if(setter&&setter.set){setter.set.call(el,\"" + jsEscape(value) + "\");}else{el.value=\"" + jsEscape(value) + "\";}el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return JSON.stringify({ok:true});})()";
+                js = "(()=>{var el=document.querySelector(\"" + BrowserStepCodec.escape(selector) + "\");if(!el)return JSON.stringify({ok:false,error:'no_element'});var setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')||Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value');if(setter&&setter.set){setter.set.call(el,\"" + BrowserStepCodec.escape(value) + "\");}else{el.value=\"" + BrowserStepCodec.escape(value) + "\";}el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return JSON.stringify({ok:true});})()";
                 break;
             }
             case "scroll": {
                 String to = step.optString("to", "");
                 int dy = step.optInt("dy", 0);
-                js = "(()=>{if('top'==='" + jsEscape(to) + "'){window.scrollTo(0,0);}else if('bottom'==='" + jsEscape(to) + "'){window.scrollTo(0,document.body.scrollHeight);}else{window.scrollBy(0," + dy + ");}return JSON.stringify({ok:true});})()";
+                js = "(()=>{if('top'==='" + BrowserStepCodec.escape(to) + "'){window.scrollTo(0,0);}else if('bottom'==='" + BrowserStepCodec.escape(to) + "'){window.scrollTo(0,document.body.scrollHeight);}else{window.scrollBy(0," + dy + ");}return JSON.stringify({ok:true});})()";
                 break;
             }
             case "navigate": {
                 String url = step.optString("url", "");
-                tab.webView.loadUrl(url);
+                runOnMainSync(() -> tab.webView.loadUrl(url));
                 return "{\"ok\":true}";
             }
             case "wait":
-                // 主线程不允许 sleep；等待由 Rust / 调用方在下一轮 snapshot 前稍后处理。
-                return "{\"ok\":true,\"skipped\":\"wait_handled_by_caller\"}";
+                return execWait(tab, step, stepTimeout);
             case "press":
-                return "{\"ok\":true,\"skipped\":\"press_not_implemented_in_java_shell\"}";
+                return execPress(tab, step);
             default:
-                return "{\"ok\":false,\"error\":\"unknown_action\"}";
+                return "{\"ok\":false,\"error\":{\"code\":\"unknown_action\",\"message\":\"未知动作: "
+                    + BrowserStepCodec.escape(type) + "\"}}";
         }
         EvalResult result = evaluateScript(tab, js, true);
-        return result.value == null ? "{\"ok\":false,\"error\":\"empty\"}" : String.valueOf(result.value);
+        return result.value == null
+            ? "{\"ok\":false,\"error\":{\"code\":\"empty\",\"message\":\"步骤未返回结果\"}}"
+            : String.valueOf(result.value);
+    }
+
+    /**
+     * `wait` 步骤：固定毫秒等待（Handler.postDelayed，不阻塞主线程），或轮询等待
+     * 选择器元素出现；超时返回 `timeout` 错误码。
+     */
+    private String execWait(BrowserTab tab, JSONObject step, long stepTimeout) {
+        long ms = step.optLong("ms", 0);
+        String selector = step.optString("selector", "");
+        if (selector == null || selector.isEmpty()) {
+            long waitMs = ms <= 0 ? 0L : Math.min(ms, stepTimeout);
+            if (waitMs > 0 && !waitOnMainHandler(waitMs, stepTimeout)) {
+                return BrowserStepCodec.timeoutStep("等待超时");
+            }
+            return "{\"ok\":true}";
+        }
+        long deadline = SystemClock.uptimeMillis() + stepTimeout;
+        final long interval = 200L;
+        while (SystemClock.uptimeMillis() < deadline) {
+            EvalResult r = evaluateScript(tab, BrowserStepCodec.waitSelectorJs(selector), false);
+            if (r.value != null && r.value.contains("\"found\":true")) {
+                return "{\"ok\":true}";
+            }
+            long left = deadline - SystemClock.uptimeMillis();
+            if (left <= 0) break;
+            if (!waitOnMainHandler(Math.min(interval, left), stepTimeout)) {
+                break;
+            }
+        }
+        return BrowserStepCodec.timeoutStep("等待选择器元素超时: " + BrowserStepCodec.escape(selector));
+    }
+
+    /** 在主线程 Handler 上延迟 `waitMs`，等待期间阻塞当前执行线程而不阻塞主线程。 */
+    private boolean waitOnMainHandler(long waitMs, long stepTimeout) {
+        final CountDownLatch latch = new CountDownLatch(1);
+        mMainHandler.postDelayed(latch::countDown, waitMs);
+        try {
+            return latch.await(stepTimeout, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** `press` 步骤：优先派发真实按键事件；不被消费时回退到页面内 KeyboardEvent。 */
+    private String execPress(BrowserTab tab, JSONObject step) {
+        String key = step.optString("key", "");
+        int keyCode = mapKeyCode(key);
+        boolean dispatched = false;
+        if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+            final boolean[] ok = {false};
+            runOnMainSync(() -> {
+                long now = SystemClock.uptimeMillis();
+                KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0);
+                KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0);
+                boolean d = tab.webView.dispatchKeyEvent(down);
+                boolean u = tab.webView.dispatchKeyEvent(up);
+                ok[0] = d && u;
+            });
+            dispatched = ok[0];
+        }
+        if (!dispatched) {
+            EvalResult r = evaluateScript(tab, BrowserStepCodec.pressKeyJs(key), false);
+            if (r.value != null && r.value.contains("\"ok\":true")) {
+                return "{\"ok\":true}";
+            }
+            return "{\"ok\":false,\"error\":{\"code\":\"press_failed\",\"message\":\"按键无法派发: "
+                + BrowserStepCodec.escape(key) + "\"}}";
+        }
+        return "{\"ok\":true}";
+    }
+
+    /** 命名按键映射到 Android KeyEvent 键码；无法识别返回 {@link KeyEvent#KEYCODE_UNKNOWN}。 */
+    private static int mapKeyCode(String key) {
+        if (key == null) return KeyEvent.KEYCODE_UNKNOWN;
+        switch (key.trim().toLowerCase(Locale.ROOT)) {
+            case "enter":
+            case "return":
+                return KeyEvent.KEYCODE_ENTER;
+            case "back":
+                return KeyEvent.KEYCODE_BACK;
+            case "escape":
+            case "esc":
+                return KeyEvent.KEYCODE_ESCAPE;
+            case "tab":
+                return KeyEvent.KEYCODE_TAB;
+            case "space":
+            case "spacebar":
+            case " ":
+                return KeyEvent.KEYCODE_SPACE;
+            case "up":
+            case "arrowup":
+                return KeyEvent.KEYCODE_DPAD_UP;
+            case "down":
+            case "arrowdown":
+                return KeyEvent.KEYCODE_DPAD_DOWN;
+            case "left":
+            case "arrowleft":
+                return KeyEvent.KEYCODE_DPAD_LEFT;
+            case "right":
+            case "arrowright":
+                return KeyEvent.KEYCODE_DPAD_RIGHT;
+            case "home":
+                return KeyEvent.KEYCODE_MOVE_HOME;
+            case "end":
+                return KeyEvent.KEYCODE_MOVE_END;
+            case "delete":
+            case "backspace":
+                return KeyEvent.KEYCODE_DEL;
+            case "menu":
+                return KeyEvent.KEYCODE_MENU;
+            case "search":
+                return KeyEvent.KEYCODE_SEARCH;
+            default:
+                return KeyEvent.KEYCODE_UNKNOWN;
+        }
+    }
+
+    private static JSONObject parseStepResult(String stepJson) {
+        if (stepJson == null || !stepJson.startsWith("{")) return null;
+        try {
+            return new JSONObject(stepJson);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private String cmdScreenshot(JSONObject args) {
@@ -549,7 +747,7 @@ public final class BrowserService extends Service {
             applyWebContentsDebugging();
         }
         if (args.has("idleTimeoutMinutes")) {
-            mIdleTimeoutMinutes = Math.max(0, args.optInt("idleTimeoutMinutes", 10));
+            mIdleTimeoutMinutes = args.optInt("idleTimeoutMinutes", 10);
         }
         if (args.has("customUserAgent")) {
             mCustomUserAgent = args.optString("customUserAgent", "");
@@ -622,16 +820,40 @@ public final class BrowserService extends Service {
         return mTabs.get(tabId);
     }
 
+    /** 在主线程同步执行 WebView / 视图操作；已在主线程则直接运行。 */
+    private void runOnMainSync(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+            return;
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        mMainHandler.post(() -> {
+            try {
+                action.run();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            if (!latch.await(DEFAULT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                throw new RuntimeException("main-thread operation timed out");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("main-thread operation interrupted", e);
+        }
+    }
+
     private EvalResult evaluateScript(BrowserTab tab, String script, boolean awaitPromise) {
         final AtomicReference<String> valueRef = new AtomicReference<>();
         final CountDownLatch latch = new CountDownLatch(1);
         String wrapped = "(function(){ try { var p = Promise.resolve((async()=>{" + script + "})());"
             + (awaitPromise ? "return Promise.resolve(p);" : "return p;")
             + "} catch(e){ return Promise.reject(e); } })()";
-        tab.webView.evaluateJavascript(wrapped, value -> {
+        runOnMainSync(() -> tab.webView.evaluateJavascript(wrapped, value -> {
             valueRef.set(value);
             latch.countDown();
-        });
+        }));
         try {
             latch.await(LONG_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -771,9 +993,10 @@ public final class BrowserService extends Service {
 
     private void resetIdleTimer() {
         mMainHandler.removeCallbacks(mIdleRunnable);
-        if (mIdleTimeoutMinutes > 0 && !mForegroundAttached) {
-            mMainHandler.postDelayed(mIdleRunnable, mIdleTimeoutMinutes * 60_000L);
-        }
+        if (mIdleTimeoutMinutes < 0) return; // 负数：永不自动回收
+        if (mForegroundAttached) return;
+        long delay = mIdleTimeoutMinutes <= 0 ? 0L : mIdleTimeoutMinutes * 60_000L;
+        mMainHandler.postDelayed(mIdleRunnable, delay);
     }
 
     private boolean isIdleEligible() {
@@ -809,6 +1032,10 @@ public final class BrowserService extends Service {
     private void destroyTab(BrowserTab tab) {
         if (tab == null) return;
         try {
+            try {
+                tab.webView.loadUrl("about:blank");
+            } catch (Throwable ignored) {
+            }
             mOffscreenContainer.removeView(tab.webView);
             tab.webView.stopLoading();
             tab.webView.destroy();
@@ -1006,11 +1233,6 @@ public final class BrowserService extends Service {
         return errorJson("no_such_tab", "标签不存在", "可先调用 open 创建标签");
     }
 
-    private static String jsEscape(String input) {
-        if (input == null) return "";
-        return input.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
-    }
-
     /** eval 结果载体。 */
     private static final class EvalResult {
         String value;
@@ -1019,10 +1241,20 @@ public final class BrowserService extends Service {
         String fullOutputPath;
     }
 
-    /** Binder 桩：把 call 投递到主线程执行。 */
+    /** Binder 桩：普通方法投递主线程执行；`act` 序列在调用线程执行，内部跳转主线程。 */
     private final class BridgeStub extends IBrowserBridge.Stub {
         @Override
         public String call(final String method, final String argsJson) {
+            if ("act".equals(method)) {
+                // 批量动作序列在专用执行线程上顺序跑，步骤里的 WebView 操作经
+                // {@link #runOnMainSync} 跳转主线程，避免阻塞主线程。
+                try {
+                    return dispatch(method, argsJson);
+                } catch (Throwable t) {
+                    Logger.logStackTraceWithMessage(LOG_TAG, "browser method failed: " + method, t);
+                    return errorJson("internal", "内部错误", t.getMessage());
+                }
+            }
             final AtomicReference<String> result = new AtomicReference<>();
             final CountDownLatch latch = new CountDownLatch(1);
             long timeout = isLongMethod(method) ? LONG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;

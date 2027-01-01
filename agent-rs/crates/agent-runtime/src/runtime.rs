@@ -76,7 +76,7 @@ struct ActorState {
     paths: AgentPaths,
     models: ModelsBackend,
     session: Arc<Mutex<SessionFile>>,
-    context: AgentContext,
+    context: Arc<Mutex<AgentContext>>,
     queues: Arc<AgentQueues>,
     provider: String,
     model_id: String,
@@ -104,6 +104,10 @@ struct ActorState {
     /// Entry ids aligned to the current in-memory context messages (kept
     /// verbatim window), used to pin compaction boundaries.
     message_ids: Vec<String>,
+    /// Messages already persisted by the explicit prompt path; the loop
+    /// outcome replays its seed messages, so these are skipped on replay to
+    /// avoid writing the same entry twice to the JSONL session file.
+    prepersisted: Vec<AgentMessage>,
 }
 
 /// A clone-able handle to a running runtime.
@@ -156,6 +160,13 @@ impl AgentSessionHandle {
     /// moment; use [`Self::snapshot`] to resynchronize via `last_event_seq`.
     pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
         self.inner.bus.subscribe()
+    }
+
+    /// Subscribe and return the receiver plus every past event with
+    /// `seq > since`, for late-subscriber replay.
+    pub fn events_since(&self, since: u64) -> (broadcast::Receiver<AgentEvent>, Vec<AgentEvent>) {
+        let bus = &self.inner.bus;
+        (bus.subscribe(), bus.history_since(since))
     }
 
     /// Read the full session snapshot.
@@ -492,7 +503,7 @@ async fn assemble(options: RuntimeOptions, bus: Arc<EventBus>) -> Result<ActorSt
         paths: options.paths.clone(),
         models: options.models,
         session,
-        context,
+        context: Arc::new(Mutex::new(context)),
         queues: Arc::new(AgentQueues::new(steering_mode, follow_up_mode)),
         provider,
         model_id,
@@ -518,6 +529,7 @@ async fn assemble(options: RuntimeOptions, bus: Arc<EventBus>) -> Result<ActorSt
         bus,
         compaction_in_progress: Arc::new(AtomicBool::new(false)),
         message_ids,
+        prepersisted: Vec::new(),
     })
 }
 
@@ -758,7 +770,7 @@ async fn retry_continue(
     if s.running.load(Ordering::Relaxed) {
         return Ok(Reply::err("busy", "agent is already running"));
     }
-    if s.context.messages.is_empty() {
+    if s.context.lock().await.messages.is_empty() {
         return Ok(Reply::err(
             "invalid_state",
             "context is empty, nothing to continue",
@@ -779,16 +791,23 @@ async fn spawn_run(
     s.running.store(true, Ordering::Relaxed);
     *s.run_state.write().unwrap() = RunState::Streaming;
 
+    let context = s.context.clone();
+    let hooks = build_hooks(s);
+    let config = build_config(s, hooks);
+
     let state_ref = state.clone();
     tokio::spawn(async move {
-        let mut owned = state_ref.lock().await;
-        let hooks = build_hooks(&owned);
-        let config = build_config(&owned, hooks);
+        // Hold only the context guard for the loop; the ActorState lock stays
+        // free so mid-run Steer / FollowUp / remove-queue commands can be
+        // dispatched without blocking on the in-flight run.
+        let mut ctx = context.lock().await;
         let outcome = if continue_run {
-            run_agent_loop_continue(&mut owned.context, &config, cancel).await
+            run_agent_loop_continue(&mut ctx, &config, cancel).await
         } else {
-            run_agent_loop(&mut owned.context, prompts, &config, cancel).await
+            run_agent_loop(&mut ctx, prompts, &config, cancel).await
         };
+        drop(ctx);
+        let mut owned = state_ref.lock().await;
         finalize_run(&mut owned, outcome).await;
     });
 }
@@ -843,6 +862,12 @@ async fn finalize_run(owned: &mut ActorState, outcome: AgentLoopOutcome) {
         }
         if let AgentMessage::Assistant { usage, .. } = msg {
             last_usage = *usage;
+        }
+        // The explicit prompt path already persisted seed messages; skip the
+        // replay copy so the JSONL file never duplicates an entry.
+        if let Some(pos) = owned.prepersisted.iter().position(|p| p == msg) {
+            owned.prepersisted.remove(pos);
+            continue;
         }
         let mut session = owned.session.lock().await;
         let _ = session.append_message(msg.clone());
@@ -992,10 +1017,11 @@ fn list_tools(s: &ActorState) -> Result<Reply, RuntimeError> {
     let mut tools = Vec::new();
     for decl in s.registry.declarations() {
         let is_active = active.contains(&decl.name);
+        // Shape matches the protocol `RegisteredToolInfo` DTO: the per-tool
+        // source is already carried inside `declaration.source`.
         tools.push(serde_json::json!({
             "declaration": decl,
             "isActive": is_active,
-            "source": decl.source,
         }));
     }
     Ok(Reply::ok(serde_json::json!({ "tools": tools })))
@@ -1021,8 +1047,9 @@ async fn new_session(
     );
     let file = SessionFile::create_new(&path, s.cwd.read().unwrap().clone(), id.clone())?;
     *s.session.lock().await = file;
-    s.context.messages = Vec::new();
+    s.context.lock().await.messages = Vec::new();
     s.message_ids = Vec::new();
+    s.prepersisted = Vec::new();
     s.session_id = id.clone();
     s.session_file_path = path.clone();
     s.bus.set_session_id(id.clone());
@@ -1063,7 +1090,7 @@ async fn resume_session(
     let state = file.state_at(&leaf)?;
     let message_ids = aligned_message_ids(&file, &view.messages);
     *s.session.lock().await = file;
-    s.context.messages = view.messages;
+    s.context.lock().await.messages = view.messages;
     s.message_ids = message_ids;
     s.session_id = id.clone();
     s.session_file_path = PathBuf::from(&session_file_path);
@@ -1093,7 +1120,7 @@ async fn navigate_tree(
     let leaf = file.leaf_id().to_string();
     let view = file.build_context(&leaf)?;
     s.message_ids = aligned_message_ids(&file, &view.messages);
-    s.context.messages = view.messages;
+    s.context.lock().await.messages = view.messages;
     drop(file);
     emit_tree_changed(s);
     Ok(Reply::ok_empty())
@@ -1116,6 +1143,7 @@ async fn fork_session(s: &mut ActorState, from_id: Option<String>) -> Result<Rep
     let message_ids = aligned_message_ids(&fork, &view.messages);
     drop(file);
     *s.session.lock().await = fork;
+    s.context.lock().await.messages = view.messages;
     s.message_ids = message_ids;
     s.session_id = fork_id.clone();
     s.session_file_path = path.clone();
@@ -1228,23 +1256,26 @@ async fn manual_compact(
     });
 
     let keep_recent = s.settings.keep_recent_tokens_on_compact;
-    let outcome = compaction::summarize(
-        &s.models.client,
-        &s.models.resolver,
-        &s.provider,
-        &s.model_id,
-        &s.context.messages,
-        keep_recent,
-        instructions.as_deref(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let outcome = {
+        let ctx = s.context.lock().await;
+        compaction::summarize(
+            &s.models.client,
+            &s.models.resolver,
+            &s.provider,
+            &s.model_id,
+            &ctx.messages,
+            keep_recent,
+            instructions.as_deref(),
+            &CancellationToken::new(),
+        )
+        .await
+    };
 
     match outcome {
         Ok(outcome) => {
-            if outcome.keep_from_index < s.context.messages.len() {
-                let kept: Vec<AgentMessage> =
-                    s.context.messages[outcome.keep_from_index..].to_vec();
+            let mut ctx = s.context.lock().await;
+            if outcome.keep_from_index < ctx.messages.len() {
+                let kept: Vec<AgentMessage> = ctx.messages[outcome.keep_from_index..].to_vec();
                 let first_kept_id = s
                     .message_ids
                     .get(outcome.keep_from_index)
@@ -1256,7 +1287,8 @@ async fn manual_compact(
                     tools_removed: Vec::new(),
                     timestamp: agent_protocol::now_ms(),
                 };
-                s.context.messages = std::iter::once(summary_msg).chain(kept).collect();
+                ctx.messages = std::iter::once(summary_msg).chain(kept).collect();
+                drop(ctx);
                 if let Ok(mut session) = s.session.try_lock() {
                     let _ = session.append_compaction(
                         outcome.summary.clone(),
@@ -1302,7 +1334,11 @@ fn build_snapshot_from_state(s: &ActorState) -> SessionSnapshot {
     let follow_up = s.queues.preview_follow_up_text();
     let registered = s.registry.len();
     let active = s.active_names.read().unwrap().clone();
-    let context_tokens = estimate_context_tokens(&s.context.messages);
+    let context_tokens = s
+        .context
+        .try_lock()
+        .map(|g| estimate_context_tokens(&g.messages))
+        .unwrap_or(0);
     let context_window = s
         .models
         .resolver
@@ -1376,7 +1412,8 @@ fn persist_message(s: &mut ActorState, msg: AgentMessage) -> Result<(), RuntimeE
         .session
         .try_lock()
         .map_err(|e| RuntimeError::Other(format!("session lock: {e}")))?;
-    let entry = session.append_message(msg)?;
+    let entry = session.append_message(msg.clone())?;
     s.message_ids.push(entry.id);
+    s.prepersisted.push(msg);
     Ok(())
 }

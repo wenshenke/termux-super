@@ -1,7 +1,9 @@
 //! File manager self-drawn view: breadcrumb strip, quick links, dual/single
-//! panes, entry rows and the multi-select action bar.
+//! panes, entry rows, the multi-select action bar, the dual-pane divider and
+//! the heavy overlay subviews.
 
 use super::{FileEntry, FileKind, FilesHit, FilesPage};
+use crate::files::overlay_view;
 use crate::render::make_rect;
 use crate::render::Ctx;
 use ui_core::{Icon, Rect, WrapMode};
@@ -11,6 +13,11 @@ pub fn draw_page(page: &mut FilesPage, ctx: &mut Ctx) {
     page.clear_hits();
     let bounds = ctx.bounds;
     ctx.fill(bounds, ctx.theme.colors.bg);
+
+    if page.overlay_open() {
+        overlay_view::draw_overlay(page, ctx, &mut Vec::new());
+        return;
+    }
 
     let top_h = ctx.top_bar_height();
     let bar = make_rect(bounds.x, bounds.y, bounds.right(), bounds.y + top_h);
@@ -34,16 +41,25 @@ pub fn draw_page(page: &mut FilesPage, ctx: &mut Ctx) {
     );
 
     if page.dual_pane() {
-        let gap = ctx.spacing(1);
-        let pane_w = (content.width - gap) / 2.0;
-        let left = make_rect(content.x, content.y, content.x + pane_w, content.bottom());
-        let right = make_rect(
+        let gap = 12.0;
+        let usable = content.width - gap;
+        let a_w = usable * page.split_ratio();
+        let left = make_rect(content.x, content.y, content.x + a_w, content.bottom());
+        let divider = make_rect(
+            left.right(),
+            content.y,
             left.right() + gap,
+            content.bottom(),
+        );
+        let right = make_rect(
+            divider.right(),
             content.y,
             content.right(),
             content.bottom(),
         );
+        page.register_divider(divider);
         draw_pane(page, ctx, 0, left);
+        draw_divider(page, ctx, divider);
         draw_pane(page, ctx, 1, right);
     } else {
         draw_pane(page, ctx, 0, content);
@@ -138,6 +154,29 @@ fn draw_quick_links(page: &mut FilesPage, ctx: &mut Ctx, rect: &Rect) {
     }
 }
 
+/// The central divider handle between the two panes.
+fn draw_divider(page: &mut FilesPage, ctx: &mut Ctx, rect: Rect) {
+    let line = make_rect(
+        rect.center().x - 1.0,
+        rect.y + 12.0,
+        rect.center().x + 1.0,
+        rect.bottom() - 12.0,
+    );
+    ctx.fill(line, ctx.theme.colors.hairline);
+    let grip = make_rect(
+        rect.center().x - 8.0,
+        rect.center().y - 16.0,
+        rect.center().x + 8.0,
+        rect.center().y + 16.0,
+    );
+    ctx.fill_round(
+        grip,
+        ctx.theme.dims.radius_small,
+        ctx.theme.colors.surface_subtle,
+    );
+    let _ = page;
+}
+
 fn draw_pane(page: &mut FilesPage, ctx: &mut Ctx, pane_index: usize, rect: Rect) {
     ctx.fill(rect, ctx.theme.colors.bg);
     ctx.push_clip(rect);
@@ -148,6 +187,7 @@ fn draw_pane(page: &mut FilesPage, ctx: &mut Ctx, pane_index: usize, rect: Rect)
         .as_ref()
         .map(|p| p.selected.clone())
         .unwrap_or_default();
+    let diffs = page.diff_indices(pane_index).cloned().unwrap_or_default();
 
     let header_h = 30.0;
     let row_h = 52.0;
@@ -184,6 +224,12 @@ fn draw_pane(page: &mut FilesPage, ctx: &mut Ctx, pane_index: usize, rect: Rect)
                 row,
                 ctx.theme.dims.radius_medium,
                 ctx.theme.colors.accent_soft,
+            );
+        } else if diffs.contains(&i) {
+            ctx.fill_round(
+                row,
+                ctx.theme.dims.radius_medium,
+                ctx.theme.colors.diff_del_bg,
             );
         }
         let icon = entry_icon(entry.kind);
@@ -282,6 +328,8 @@ fn draw_action_bar(page: &mut FilesPage, ctx: &mut Ctx, bar: &Rect) {
     );
 
     let actions = [
+        (Icon::Copy, FilesHit::CopyToOpposite),
+        (Icon::Cut, FilesHit::MoveToOpposite),
         (Icon::Trash, FilesHit::Delete),
         (Icon::Archive, FilesHit::Compress),
         (Icon::Share, FilesHit::Share),

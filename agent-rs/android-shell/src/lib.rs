@@ -14,6 +14,9 @@ mod bridges;
 mod dispatch;
 mod fallback_models;
 mod files_controller;
+mod files_logic;
+mod files_service;
+mod files_shared;
 mod fonts;
 mod native_bridge;
 mod render_bits;
@@ -21,6 +24,9 @@ mod state;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::files_shared::FilesShared;
 
 use bridge_api::BrowserBridge;
 use jni::objects::{JClass, JObject, JString};
@@ -93,9 +99,8 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
     };
 
     let prefs = UiPrefs::load(&paths.files_dir.join("ui-prefs.json")).unwrap_or_default();
-    // The Java side does not forward the system dark mode yet; the default is a
-    // dark neutral theme until that parameter lands.
-    let mut app = UiApp::new(prefs, true);
+    let system_dark = state::system_dark();
+    let mut app = UiApp::new(prefs.clone(), system_dark);
     let loaded_fonts = fonts::inject_fonts(&mut app);
     tracing::debug!(target: "android_shell", fonts = loaded_fonts, "font injection done");
 
@@ -104,6 +109,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
             mode,
             paths,
             app: std::sync::Mutex::new(app),
+            prefs: prefs.clone(),
             runtime: None,
             handle: None,
             browser_queue: std::sync::Mutex::new(VecDeque::new()),
@@ -114,6 +120,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
             skills: Default::default(),
             gesture: Default::default(),
             density: std::sync::Mutex::new(1.0),
+            files: Arc::new(FilesShared::new()),
         };
         *state::lock() = Some(state);
         return jboolean::from(true);
@@ -122,13 +129,14 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
     let skills_dir = paths.files_dir.join("skills");
 
     match bootstrap::assemble_runtime(&paths) {
-        Ok((runtime, handle, model_options, degraded)) => {
+        Ok((runtime, handle, model_options, degraded, shell)) => {
             let pump_handle = handle.clone();
             let skills = bootstrap::build_registry(&paths);
             let state = ShellState {
                 mode,
                 paths,
                 app: std::sync::Mutex::new(app),
+                prefs: prefs.clone(),
                 runtime: Some(runtime),
                 handle: Some(handle),
                 browser_queue: std::sync::Mutex::new(VecDeque::new()),
@@ -139,8 +147,17 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
                 skills,
                 gesture: Default::default(),
                 density: std::sync::Mutex::new(1.0),
+                files: Arc::new(FilesShared::new()),
             };
             *state::lock() = Some(state);
+            {
+                let state_ref = state::lock();
+                state_ref
+                    .as_ref()
+                    .expect("state just stored")
+                    .files
+                    .set_shell(shell);
+            }
             bootstrap::bootstrap(state::lock().as_ref().expect("state just stored"));
             bootstrap::spawn_pump(pump_handle);
         }
@@ -150,6 +167,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
                 mode,
                 paths,
                 app: std::sync::Mutex::new(app),
+                prefs: prefs.clone(),
                 runtime: None,
                 handle: None,
                 browser_queue: std::sync::Mutex::new(VecDeque::new()),
@@ -160,6 +178,7 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeInit(
                 skills: Default::default(),
                 gesture: Default::default(),
                 density: std::sync::Mutex::new(1.0),
+                files: Arc::new(FilesShared::new()),
             };
             *state::lock() = Some(state);
             files_controller::post_notice("运行环境启动失败：部分功能不可用，请查看配置后重试");
@@ -226,6 +245,32 @@ fn reply_to_env(env: &mut JNIEnv, reply: &agent_runtime::CommandReply) -> jstrin
     env.new_string(serialized)
         .map(|j| j.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+// ---------------------------------------------------------------------------
+// nativeSetSystemDarkMode
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeSetSystemDarkMode(
+    _env: JNIEnv,
+    _class: JClass,
+    dark: jboolean,
+) {
+    let dark = state::set_system_dark(dark != 0);
+    let guard = state::lock();
+    if let Some(state) = guard.as_ref() {
+        {
+            let mut app = state.app.lock().unwrap_or_else(|e| e.into_inner());
+            app.apply_prefs(state.prefs.clone(), dark);
+        }
+        dispatch::notify_page(1);
+        dispatch::notify_page(3);
+        dispatch::notify_page(4);
+        dispatch::notify_page(40);
+        dispatch::notify_page(41);
+        dispatch::notify_page(50);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +401,10 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeTouchEvent(
             gesture.down = Some((point.x, point.y));
             gesture.last = (point.x, point.y);
             gesture.moved = false;
+            if page_id == PAGE_FILES {
+                let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+                guard.files_pan_start(point);
+            }
             Vec::new()
         }
         // ACTION_MOVE
@@ -373,7 +422,13 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeTouchEvent(
             let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
             match page_id {
                 PAGE_AGENT | PAGE_BROWSER_PANEL => guard.pan_agent(dy),
-                PAGE_FILES => guard.pan_files(dx, dy),
+                PAGE_FILES => {
+                    if guard.files().divider_dragging() {
+                        guard.files_drag_divider(dx);
+                    } else {
+                        guard.pan_files(dx, dy);
+                    }
+                }
                 _ => {}
             }
             gesture.last = (point.x, point.y);
@@ -381,6 +436,10 @@ pub extern "C" fn Java_com_termux_app_agent_AgentNativeBridge_nativeTouchEvent(
         }
         // ACTION_UP
         2 => {
+            if page_id == PAGE_FILES {
+                let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+                guard.files_pan_end();
+            }
             if !gesture.moved {
                 let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
                 guard.tap(page_id, point)

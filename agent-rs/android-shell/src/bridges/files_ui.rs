@@ -6,6 +6,7 @@ use bridge_api::files_ui::FilesUiBridge;
 
 use crate::dispatch;
 use crate::files_controller;
+use crate::files_logic;
 use crate::state;
 
 /// JNI-backed [`FilesUiBridge`].
@@ -16,23 +17,34 @@ impl FilesUiBridge for JniFilesUiBridge {
     async fn reveal(
         &self,
         path: &str,
-        _selected: Vec<String>,
+        selected_paths: Vec<String>,
         focus: bool,
     ) -> Result<(), BridgeError> {
-        let state = state::lock();
-        let Some(state) = state.as_ref() else {
+        let state_guard = state::lock();
+        let Some(state) = state_guard.as_ref() else {
             return Err(BridgeError::new("not_ready", "shell is not initialized"));
         };
-        let abs = files_controller::resolve_path(path, &state.paths.home_dir.to_string_lossy());
+        let home = state.paths.home_dir.to_string_lossy().into_owned();
+        let abs = files_controller::resolve_path(path, &home);
+        let (parent, highlight) = files_logic::reveal_target(&abs);
+        drop(state_guard);
 
-        let state = state::lock();
-        let Some(state) = state.as_ref() else {
+        let state_guard = state::lock();
+        let Some(state) = state_guard.as_ref() else {
             return Err(BridgeError::new("not_ready", "shell is not initialized"));
         };
-        files_controller::navigate(state, 0, &abs);
-        if focus {
-            dispatch::request_page_switch(2);
-        }
+        // Load the parent directory before highlighting the target entry.
+        files_controller::list_and_feed(state, 0, &parent);
+
+        let mut guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = files_controller::breadcrumb(&parent);
+        let mut selected = selected_paths;
+        selected.extend(highlight);
+        let actions = guard.files_reveal(segments, selected, focus);
+        drop(guard);
+        drop(state_guard);
+
+        dispatch::dispatch(actions);
         Ok(())
     }
 }

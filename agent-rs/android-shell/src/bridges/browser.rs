@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use bridge_api::browser::{
-    ActResult, BrowserAction, BrowserBridge, BrowserOpenRequest, BrowserOpenResult, BrowserTabInfo,
-    EvalResult, ScreenshotFormat, ScreenshotResult, SnapshotResult, StepResult,
+    ActResult, BrowserAction, BrowserBridge, BrowserHistoryResult, BrowserOpenRequest,
+    BrowserOpenResult, BrowserTabInfo, EvalResult, ScreenshotFormat, ScreenshotResult,
+    SnapshotResult, StepResult,
 };
 use bridge_api::error::BridgeError;
 use jni::objects::JValueOwned;
@@ -77,6 +78,23 @@ fn alt_field(value: &Value, primary: &str, fallback: &str) -> String {
     } else {
         primary_value
     }
+}
+
+/// Dispatch a history-navigation `tab_action` and decode the resulting history state.
+fn history_action(action: &str, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+    let data = call("tab_action", json!({ "tabId": tab_id, "action": action }))?;
+    Ok(BrowserHistoryResult {
+        can_go_back: data
+            .get("canGoBack")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        can_go_forward: data
+            .get("canGoForward")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        url: str_field(&data, "url"),
+        title: str_field(&data, "title"),
+    })
 }
 
 #[async_trait]
@@ -158,6 +176,22 @@ impl BrowserBridge for JniBrowserBridge {
     async fn tabs_close(&self, tab_id: &str) -> Result<(), BridgeError> {
         call("tabs_close", json!({ "tabId": tab_id }))?;
         Ok(())
+    }
+
+    async fn go_back(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        history_action("back", tab_id)
+    }
+
+    async fn go_forward(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        history_action("forward", tab_id)
+    }
+
+    async fn reload(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        history_action("reload", tab_id)
+    }
+
+    async fn stop_loading(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        history_action("stop", tab_id)
     }
 
     async fn eval_js(

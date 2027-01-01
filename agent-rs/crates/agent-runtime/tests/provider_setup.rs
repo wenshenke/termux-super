@@ -73,6 +73,7 @@ async fn prompt_without_config_is_rejected_with_model_config_error() {
     let empty = agent_runtime::ModelsBackend {
         client: Arc::new(EmptyClient),
         resolver: Arc::new(EmptyResolver),
+        registry: None,
     };
     let options = RuntimeOptions {
         models: empty,

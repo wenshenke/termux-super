@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use agent_protocol::AgentCommand;
@@ -92,13 +93,16 @@ struct RpcRequest {
     params: Option<Value>,
 }
 
+type SharedWriter = Arc<Mutex<OwnedWriteHalf>>;
+
 async fn serve_connection(
     stream: UnixStream,
     handle: Arc<AgentSessionHandle>,
 ) -> std::io::Result<()> {
-    let mut subscriber: Option<tokio::sync::broadcast::Receiver<agent_protocol::AgentEvent>> = None;
-    let mut since: u64 = 0;
-    let mut reader = tokio::io::BufReader::new(stream);
+    let (read, write) = stream.into_split();
+    let writer: SharedWriter = Arc::new(Mutex::new(write));
+    let mut reader = BufReader::new(read);
+    let mut forwarder: Option<JoinHandle<()>> = None;
     let mut line = String::new();
 
     loop {
@@ -115,7 +119,7 @@ async fn serve_connection(
             Ok(v) => v,
             Err(_) => {
                 write_reply(
-                    &mut reader,
+                    &writer,
                     &json!({"id": Value::Null, "error": {"code": -32602, "message": "invalid JSON"}}),
                 )
                 .await?;
@@ -127,7 +131,7 @@ async fn serve_connection(
             Ok(r) => r,
             Err(_) => {
                 write_reply(
-                    &mut reader,
+                    &writer,
                     &json!({"id": Value::Null, "error": {"code": -32602, "message": "invalid params"}}),
                 )
                 .await?;
@@ -142,7 +146,7 @@ async fn serve_connection(
                         Ok(c) => c,
                         Err(_) => {
                             write_reply(
-                                &mut reader,
+                                &writer,
                                 &error_reply(req.id.clone(), -32602, "invalid command"),
                             )
                             .await?;
@@ -151,7 +155,7 @@ async fn serve_connection(
                     },
                     None => {
                         write_reply(
-                            &mut reader,
+                            &writer,
                             &error_reply(req.id.clone(), -32602, "missing command"),
                         )
                         .await?;
@@ -159,65 +163,91 @@ async fn serve_connection(
                     }
                 };
                 let reply = handle.send_command(cmd).await;
-                write_reply(&mut reader, &json!({"id": req.id, "result": reply})).await?;
+                write_reply(&writer, &json!({"id": req.id, "result": reply})).await?;
             }
             "get_snapshot" => {
                 let snap = handle.snapshot().await;
-                write_reply(&mut reader, &json!({"id": req.id, "result": snap})).await?;
+                write_reply(&writer, &json!({"id": req.id, "result": snap})).await?;
             }
             "subscribe" => {
-                since = req
+                let since = req
                     .params
                     .and_then(|p| p.get("sinceSeq").and_then(|v| v.as_u64()))
                     .unwrap_or(0);
+                // Subscribe before snapshotting so events emitted in this gap are
+                // held in the receiver's backlog and replayed below.
+                let (rx, replay) = handle.events_since(since);
                 let snap = handle.snapshot().await;
-                subscriber = Some(handle.subscribe_events());
                 write_reply(
-                    &mut reader,
+                    &writer,
                     &json!({"id": req.id, "result": {"lastSeq": snap.last_event_seq, "snapshot": snap, "sinceSeq": since}}),
                 )
                 .await?;
+
+                if let Some(previous) = forwarder.take() {
+                    previous.abort();
+                }
+                forwarder = Some(tokio::spawn(forward_events(
+                    writer.clone(),
+                    rx,
+                    since,
+                    replay,
+                )));
             }
             other => {
                 write_reply(
-                    &mut reader,
+                    &writer,
                     &error_reply(req.id.clone(), -32601, format!("unknown method: {other}")),
                 )
                 .await?;
             }
         }
+    }
 
-        // Drain any already-subscribed event notifications this connection has
-        // queued, but do not block the command loop on a slow consumer.
-        if let Some(rx) = subscriber.as_mut() {
-            while let Ok(event) = rx.try_recv() {
-                if event.seq > since {
-                    let _ = write_notification(&mut reader, "event", &event).await;
-                }
-            }
-        }
+    if let Some(forwarder) = forwarder {
+        forwarder.abort();
     }
     Ok(())
 }
 
-async fn write_reply(
-    reader: &mut tokio::io::BufReader<UnixStream>,
-    body: &Value,
-) -> std::io::Result<()> {
-    let stream = reader.get_mut();
+/// Replay events already retained for this subscriber, then stream live events.
+/// Only events with `seq > since` are forwarded; duplicates and stale events
+/// are filtered out by the caller's sequence check.
+async fn forward_events(
+    writer: SharedWriter,
+    mut rx: broadcast::Receiver<agent_protocol::AgentEvent>,
+    since: u64,
+    replay: Vec<agent_protocol::AgentEvent>,
+) {
+    // Replay retained history captured before the live subscription opened.
+    for event in replay {
+        if event.seq > since {
+            let _ = write_notification(&writer, "event", &event).await;
+        }
+    }
+
+    while let Ok(event) = rx.recv().await {
+        if event.seq > since {
+            let _ = write_notification(&writer, "event", &event).await;
+        }
+    }
+}
+
+async fn write_reply(writer: &SharedWriter, body: &Value) -> std::io::Result<()> {
     let line = serde_json::to_string(body)?;
-    stream.write_all(line.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await
+    let mut guard = writer.lock().await;
+    guard.write_all(line.as_bytes()).await?;
+    guard.write_all(b"\n").await?;
+    guard.flush().await
 }
 
 async fn write_notification(
-    reader: &mut tokio::io::BufReader<UnixStream>,
+    writer: &SharedWriter,
     method: &str,
     event: &agent_protocol::AgentEvent,
 ) -> std::io::Result<()> {
     let body = json!({"method": method, "params": event});
-    write_reply(reader, &body).await
+    write_reply(writer, &body).await
 }
 
 fn error_reply(id: Option<Value>, code: i32, message: impl Into<String>) -> Value {

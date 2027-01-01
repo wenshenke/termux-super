@@ -39,7 +39,7 @@ impl Extension for BrowserExtension {
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Drive the in-app browser (open/snapshot/screenshot/eval/act/tabs/console/shutdown).")
+        Some("Drive the in-app browser (open/snapshot/screenshot/eval/act/history/tabs/console/shutdown).")
     }
 
     async fn init(&self, api: &mut ExtensionApi<'_>) -> Result<(), ExtensionError> {

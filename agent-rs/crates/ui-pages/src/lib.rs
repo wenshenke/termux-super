@@ -36,14 +36,23 @@ mod page_ids;
 mod render;
 mod terminal;
 
-pub use action::{BrowserChromeAction, FilesOp, HapticKind, UiAction};
+pub use action::{
+    BrowserChromeAction, ConflictDecision, EditorSearchAction, FilesOp, HapticKind, TaskOp,
+    ToolchainOp, TransferOp, TrashOp, UiAction,
+};
 pub use agent::{
     AgentPage, AttachmentChip, ModelOption, OpenPanel, PromptView, ProviderApi, SendMode,
     SettingsSummary, SetupField, SkillListItem,
 };
 pub use browser::{BarHit, BrowserBarPage, BrowserHit, BrowserPanelPage, BrowserTabView};
 pub use details::format_bytes;
-pub use files::{FileEntry, FileKind, FilesHit, FilesPage, Pane, QuickLink};
+pub use files::{
+    ApkInfo, AppEntry, ArchiveEntry, ArchiveFeed, CaseRule, ChannelInfo, ChannelKind, ChannelProbe,
+    ConflictInfo, EditorFeed, FileEntry, FileKind, FilesHit, FilesOverlay, FilesOverlayHit,
+    FilesOverlayKind, FilesPage, HexFeed, JadxFeed, JadxFile, JadxNode, Pane, PreviewInfo,
+    QuickLink, RenameField, RenamePreview, RenameRule, RenameState, TaskStatus, TaskView,
+    ToolchainTool, TrashEntry,
+};
 pub use page_ids::{
     page_label, PAGE_AGENT, PAGE_BROWSER_FULLSCREEN_BOTTOM, PAGE_BROWSER_FULLSCREEN_TOP,
     PAGE_BROWSER_PANEL, PAGE_FILES, PAGE_TERMINAL_CHROME, PAGE_TERMINAL_NATIVE, SELF_DRAWN_PAGES,
@@ -269,9 +278,13 @@ impl UiApp {
                     .unwrap_or_default()
             }
             PAGE_FILES => {
-                let hit = self.files.hit(point).cloned();
-                hit.map(|hit| self.dispatch_files_hit(&hit))
-                    .unwrap_or_default()
+                if let Some(hit) = self.files.overlay_hit(point).cloned() {
+                    self.dispatch_files_overlay_hit(&hit)
+                } else {
+                    let hit = self.files.hit(point).cloned();
+                    hit.map(|hit| self.dispatch_files_hit(&hit))
+                        .unwrap_or_default()
+                }
             }
             PAGE_BROWSER_PANEL => {
                 let hit = self.browser_panel.hit(point).cloned();
@@ -313,6 +326,11 @@ impl UiApp {
                 }
                 Vec::new()
             }
+            PAGE_FILES => {
+                // Level-by-level exit through the overlay stack.
+                self.files.back();
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -328,6 +346,24 @@ impl UiApp {
         self.files.pan(dx, dy);
     }
 
+    /// Touch-down on the file page: if the point lands on the dual-pane divider,
+    /// start a split-ratio drag; otherwise the active list scrolls on pan.
+    pub fn files_pan_start(&mut self, point: Point) {
+        if self.files.dual_pane() && self.files.divider_hit(point) {
+            self.files.set_divider_dragging(true);
+        }
+    }
+
+    /// Touch-up ends an in-flight divider drag.
+    pub fn files_pan_end(&mut self) {
+        self.files.set_divider_dragging(false);
+    }
+
+    /// Adjust the dual-pane split ratio by a horizontal delta in dp.
+    pub fn files_drag_divider(&mut self, dx: f32) {
+        self.files.adjust_split(dx);
+    }
+
     // ---- IME bridge (agent input editor) -------------------------------------
 
     /// The editor the soft keyboard currently targets: the focused setup/settings
@@ -336,9 +372,33 @@ impl UiApp {
         self.agent.active_editor()
     }
 
+    /// Files overlay editor backing the focused auxiliary field, if any.
+    fn files_editor(&mut self) -> Option<&mut TextEditorState> {
+        match self.files.overlay_mut().current_mut()? {
+            FilesOverlayKind::Editor(state) => Some(state.active_editor()),
+            FilesOverlayKind::Hex(state) => state.active_editor(),
+            FilesOverlayKind::Rename(state) => state.active_editor(),
+            _ => None,
+        }
+    }
+
+    /// Read-only view of the files overlay focused field editor.
+    fn files_editor_text(&self) -> Option<&TextEditorState> {
+        match self.files.overlay().current()? {
+            FilesOverlayKind::Editor(state) => Some(state.active_editor_text()),
+            FilesOverlayKind::Hex(state) => state.active_editor_text(),
+            FilesOverlayKind::Rename(state) => state.active_editor_text(),
+            _ => None,
+        }
+    }
+
     /// IME: start or update the composing range.
     pub fn ime_set_composing(&mut self, text: &str, cursor_offset: usize) {
         let now = self.agent.now_ms();
+        if let Some(editor) = self.files_editor() {
+            editor.set_composing(text, cursor_offset, now);
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.set_composing(text, cursor_offset, now),
             None => self
@@ -351,6 +411,10 @@ impl UiApp {
     /// IME: commit composing / replacement text.
     pub fn ime_commit(&mut self, text: &str) {
         let now = self.agent.now_ms();
+        if let Some(editor) = self.files_editor() {
+            editor.commit_composing(text, now);
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.commit_composing(text, now),
             None => self.agent.input_mut().commit_composing(text, now),
@@ -359,6 +423,10 @@ impl UiApp {
 
     /// IME: finish composition without committing extra text.
     pub fn ime_finish_composing(&mut self) {
+        if let Some(editor) = self.files_editor() {
+            editor.finish_composing();
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.finish_composing(),
             None => self.agent.input_mut().finish_composing(),
@@ -368,6 +436,10 @@ impl UiApp {
     /// IME: delete surrounding text by codepoint count.
     pub fn ime_delete_surrounding(&mut self, before: usize, after: usize) {
         let now = self.agent.now_ms();
+        if let Some(editor) = self.files_editor() {
+            editor.delete_surrounding_text(before, after, now);
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.delete_surrounding_text(before, after, now),
             None => self
@@ -380,6 +452,10 @@ impl UiApp {
     /// IME: insert text at the caret.
     pub fn ime_insert(&mut self, text: &str) {
         let now = self.agent.now_ms();
+        if let Some(editor) = self.files_editor() {
+            editor.insert_text(text, now);
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.insert_text(text, now),
             None => self.agent.input_mut().insert_text(text, now),
@@ -388,6 +464,10 @@ impl UiApp {
 
     /// IME: move the caret to a byte offset.
     pub fn ime_move_cursor(&mut self, index: usize) {
+        if let Some(editor) = self.files_editor() {
+            editor.set_cursor(index);
+            return;
+        }
         match self.form_editor() {
             Some(editor) => editor.set_cursor(index),
             None => self.agent.input_mut().set_cursor(index),
@@ -396,6 +476,9 @@ impl UiApp {
 
     /// Text before the caret (IME context).
     pub fn ime_text_before_cursor(&self) -> &str {
+        if let Some(editor) = self.files_editor_text() {
+            return editor.text_before_cursor();
+        }
         match self.agent.active_editor_text() {
             Some(editor) => editor.text_before_cursor(),
             None => self.agent.input().text_before_cursor(),
@@ -404,6 +487,9 @@ impl UiApp {
 
     /// Text after the caret (IME context).
     pub fn ime_text_after_cursor(&self) -> &str {
+        if let Some(editor) = self.files_editor_text() {
+            return editor.text_after_cursor();
+        }
         match self.agent.active_editor_text() {
             Some(editor) => editor.text_after_cursor(),
             None => self.agent.input().text_after_cursor(),
@@ -412,6 +498,9 @@ impl UiApp {
 
     /// Current editor text.
     pub fn ime_text(&self) -> &str {
+        if let Some(editor) = self.files_editor_text() {
+            return editor.text();
+        }
         match self.agent.active_editor_text() {
             Some(editor) => editor.text(),
             None => self.agent.input().text(),
@@ -443,6 +532,136 @@ impl UiApp {
     /// Set the files quick-link bookmarks.
     pub fn set_files_quick_links(&mut self, links: Vec<QuickLink>) {
         self.files.set_quick_links(links);
+    }
+
+    // ---- Files overlay feeds ---------------------------------------------------
+
+    /// Feed the standalone file preview snapshot and open the preview overlay.
+    pub fn set_files_preview(&mut self, info: PreviewInfo) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Preview(info));
+    }
+
+    /// Feed the text editor snapshot and open the editor overlay.
+    pub fn set_files_editor(&mut self, feed: EditorFeed) {
+        let state = files::editor::EditorState::from_feed(feed, self.agent.now_ms());
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Editor(state));
+    }
+
+    /// Feed a HEX chunk and open the HEX editor overlay.
+    pub fn set_files_hex(&mut self, feed: HexFeed) {
+        let state = files::hex::HexState::from_feed(feed);
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Hex(state));
+    }
+
+    /// Feed the archive virtual directory and open the archive browser overlay.
+    pub fn set_files_archive(&mut self, feed: ArchiveFeed) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Archive(feed));
+    }
+
+    /// Feed the APK manifest summary and open the APK info overlay.
+    pub fn set_files_apk_info(&mut self, info: ApkInfo) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::ApkInfo(info));
+    }
+
+    /// Feed the toolchain tool list and open the workbench overlay.
+    pub fn set_files_toolchain(&mut self, tools: Vec<ToolchainTool>) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Toolchain(tools));
+    }
+
+    /// Feed the installed-app list and open the apps overlay.
+    pub fn set_files_apps(&mut self, apps: Vec<AppEntry>) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Apps(apps));
+    }
+
+    /// Feed the JADX source tree and open the tree browser overlay.
+    pub fn set_files_jadx(&mut self, feed: JadxFeed) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Jadx(feed));
+    }
+
+    /// Feed the background task list and open the task center overlay.
+    pub fn set_files_tasks(&mut self, tasks: Vec<TaskView>) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Tasks(tasks));
+    }
+
+    /// Feed the pending conflict; `None` closes the conflict overlay.
+    pub fn set_files_conflict(&mut self, info: Option<ConflictInfo>) {
+        match info {
+            Some(info) => self
+                .files
+                .overlay_mut()
+                .set_or_open(FilesOverlayKind::Conflict(info)),
+            None => {
+                if matches!(
+                    self.files.overlay().current(),
+                    Some(FilesOverlayKind::Conflict(_))
+                ) {
+                    self.files.back();
+                }
+            }
+        }
+    }
+
+    /// Feed the trash listing and open the trash overlay.
+    pub fn set_files_trash(&mut self, entries: Vec<TrashEntry>) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Trash(entries));
+    }
+
+    /// Feed the batch-rename rule and before/after previews.
+    pub fn set_files_rename(&mut self, rule: RenameRule, previews: Vec<RenamePreview>) {
+        let state = RenameState::from_feed(rule, previews);
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Rename(state));
+    }
+
+    /// Feed the permission / channel status card.
+    pub fn set_files_channel(&mut self, info: ChannelInfo) {
+        self.files
+            .overlay_mut()
+            .set_or_open(FilesOverlayKind::Channel(info));
+    }
+
+    /// `fm_show` reveal: navigate the active files pane to `path`, highlight the
+    /// named entries. Returns `RequestPageSwitch(3)` when `focus` is set.
+    pub fn files_reveal(
+        &mut self,
+        path: Vec<String>,
+        selected: Vec<String>,
+        focus: bool,
+    ) -> Vec<UiAction> {
+        let selected: std::collections::HashSet<String> = selected.into_iter().collect();
+        self.files.reveal(path, selected, focus);
+        if focus {
+            vec![UiAction::RequestPageSwitch(PAGE_FILES)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Add a file path as an attachment chip to the agent input bar (hand-to-agent
+    /// round trip). The chip is removable on the agent screen.
+    pub fn add_agent_attachment(&mut self, path: String) {
+        self.agent.add_attachment(path);
     }
 
     /// Feed the open browser tab list.
@@ -824,11 +1043,469 @@ impl UiApp {
                 op: FilesOp::Properties,
                 indices: selected_indices(&self.files),
             }),
-            FilesHit::HandToAgent => out.push(UiAction::FilesOperation {
+            FilesHit::HandToAgent => {
+                let indices = selected_indices(&self.files);
+                let paths = self.attach_selection_to_agent();
+                out.push(UiAction::FilesOperation {
+                    pane: self.files.active_pane(),
+                    op: FilesOp::HandToAgent,
+                    indices,
+                });
+                for path in paths {
+                    out.push(UiAction::InsertAgentAttachment { path });
+                }
+            }
+            FilesHit::CopyToOpposite => out.push(UiAction::FilesTransferAcrossPanes {
                 pane: self.files.active_pane(),
-                op: FilesOp::HandToAgent,
                 indices: selected_indices(&self.files),
+                op: TransferOp::Copy,
             }),
+            FilesHit::MoveToOpposite => out.push(UiAction::FilesTransferAcrossPanes {
+                pane: self.files.active_pane(),
+                indices: selected_indices(&self.files),
+                op: TransferOp::Move,
+            }),
+        }
+        out
+    }
+
+    /// Attach the active pane selection as agent input attachment chips.
+    fn attach_selection_to_agent(&mut self) -> Vec<String> {
+        let pane = self.files.active_pane();
+        let Some(pane) = self.files.pane(pane).cloned() else {
+            return Vec::new();
+        };
+        let base = pane.path_string();
+        let mut paths = Vec::new();
+        for &i in pane.selected.iter() {
+            if let Some(entry) = pane.entries.get(i) {
+                let full = if base.ends_with('/') {
+                    format!("{base}{}", entry.name)
+                } else {
+                    format!("{base}/{}", entry.name)
+                };
+                self.agent.add_attachment(full.clone());
+                paths.push(full);
+            }
+        }
+        paths
+    }
+
+    fn dispatch_files_overlay_hit(&mut self, hit: &FilesOverlayHit) -> Vec<UiAction> {
+        let mut out = Vec::new();
+        let now = self.agent.now_ms();
+
+        match hit {
+            FilesOverlayHit::Back => {
+                self.files.back();
+            }
+
+            // ---- Preview ----------------------------------------------------
+            FilesOverlayHit::OpenInEditor => {
+                if let Some(FilesOverlayKind::Preview(p)) = self.files.overlay().current() {
+                    out.push(UiAction::FilesOpenEditor {
+                        path: p.path.clone(),
+                    });
+                }
+            }
+            FilesOverlayHit::OpenInHex => {
+                if let Some(FilesOverlayKind::Preview(p)) = self.files.overlay().current() {
+                    out.push(UiAction::FilesOpenHex {
+                        path: p.path.clone(),
+                    });
+                }
+            }
+            FilesOverlayHit::HandToAgent => {
+                if let Some(FilesOverlayKind::Preview(p)) = self.files.overlay().current() {
+                    self.agent.add_attachment(p.path.clone());
+                    out.push(UiAction::InsertAgentAttachment {
+                        path: p.path.clone(),
+                    });
+                }
+            }
+            FilesOverlayHit::Share => {
+                if let Some(FilesOverlayKind::Preview(p)) = self.files.overlay().current() {
+                    out.push(UiAction::FilesOperation {
+                        pane: self.files.active_pane(),
+                        op: FilesOp::Share,
+                        indices: vec![],
+                    });
+                    let _ = p;
+                }
+            }
+
+            // ---- Text editor -------------------------------------------------
+            FilesOverlayHit::EditorUndo => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.undo();
+                }
+            }
+            FilesOverlayHit::EditorRedo => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.redo();
+                }
+            }
+            FilesOverlayHit::EditorFind => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus_field(files::editor::EditorFocus::Find);
+                    state.find_next();
+                    out.push(UiAction::FilesEditorSearch {
+                        action: EditorSearchAction::FindNext,
+                        query: state.find.text().to_string(),
+                        replacement: state.replace.text().to_string(),
+                        replace_all: false,
+                    });
+                }
+            }
+            FilesOverlayHit::EditorReplace => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus_field(files::editor::EditorFocus::Replace);
+                    state.replace_current(now);
+                    out.push(UiAction::FilesEditorSearch {
+                        action: EditorSearchAction::Replace,
+                        query: state.find.text().to_string(),
+                        replacement: state.replace.text().to_string(),
+                        replace_all: false,
+                    });
+                }
+            }
+            FilesOverlayHit::EditorReplaceAll => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus_field(files::editor::EditorFocus::Replace);
+                    state.replace_all(now);
+                    out.push(UiAction::FilesEditorSearch {
+                        action: EditorSearchAction::ReplaceAll,
+                        query: state.find.text().to_string(),
+                        replacement: state.replace.text().to_string(),
+                        replace_all: true,
+                    });
+                }
+            }
+            FilesOverlayHit::EditorGoto => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus_field(files::editor::EditorFocus::Goto);
+                    let line = state.goto.text().trim().parse::<usize>().unwrap_or(0);
+                    state.goto_line(line);
+                    out.push(UiAction::FilesEditorGotoLine { line });
+                }
+            }
+            FilesOverlayHit::EditorSave | FilesOverlayHit::EditorSaveAs => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    out.push(UiAction::FilesEditorSave {
+                        path: state.feed.path.clone(),
+                        target_path: String::new(),
+                        text: state.text().to_string(),
+                        encoding: state.encoding.clone(),
+                        newline: state.newline.clone(),
+                    });
+                }
+            }
+            FilesOverlayHit::EditorInsertSymbol(symbol) => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.insert_symbol(symbol, now);
+                }
+            }
+            FilesOverlayHit::EditorTab => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.insert_tab(now);
+                }
+            }
+            FilesOverlayHit::EditorLeft => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.move_left();
+                }
+            }
+            FilesOverlayHit::EditorRight => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.move_right();
+                }
+            }
+            FilesOverlayHit::EditorHome => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.move_home();
+                }
+            }
+            FilesOverlayHit::EditorEnd => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.move_end();
+                }
+            }
+            FilesOverlayHit::EditorFocusField(proxy) => {
+                if let Some(FilesOverlayKind::Editor(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus_field(files::editor::EditorFocus::from(*proxy));
+                }
+            }
+
+            // ---- HEX editor --------------------------------------------------
+            FilesOverlayHit::HexSave | FilesOverlayHit::HexSaveAs => {
+                if let Some(FilesOverlayKind::Hex(state)) = self.files.overlay_mut().current_mut() {
+                    out.push(UiAction::FilesHexSave {
+                        path: state.feed.path.clone(),
+                        target_path: String::new(),
+                        bytes: state.working().to_vec(),
+                    });
+                }
+            }
+            FilesOverlayHit::HexJump => {
+                if let Some(FilesOverlayKind::Hex(state)) = self.files.overlay_mut().current_mut() {
+                    state.apply_jump();
+                }
+            }
+            FilesOverlayHit::HexSearch => {
+                if let Some(FilesOverlayKind::Hex(state)) = self.files.overlay_mut().current_mut() {
+                    state.find_next();
+                }
+            }
+            FilesOverlayHit::HexNext => {
+                if let Some(FilesOverlayKind::Hex(state)) = self.files.overlay_mut().current_mut() {
+                    let offset = state.feed.offset + state.working.len() as u64;
+                    out.push(UiAction::FilesHexRequestChunk {
+                        path: state.feed.path.clone(),
+                        offset,
+                    });
+                }
+            }
+            FilesOverlayHit::HexCell { index } => {
+                if let Some(FilesOverlayKind::Hex(state)) = self.files.overlay_mut().current_mut() {
+                    state.select(*index);
+                    state.clear_pending();
+                }
+            }
+
+            // ---- Archive ------------------------------------------------------
+            FilesOverlayHit::ArchiveEntryOpen { index } => {
+                if let Some(FilesOverlayKind::Archive(feed)) = self.files.overlay().current() {
+                    if let Some(entry) = feed.entries.get(*index) {
+                        if entry.is_dir {
+                            out.push(UiAction::FilesArchiveEnter {
+                                archive: feed.archive.clone(),
+                                entry: entry.name.clone(),
+                            });
+                        } else {
+                            out.push(UiAction::FilesArchivePreview {
+                                archive: feed.archive.clone(),
+                                entry: entry.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            FilesOverlayHit::ArchiveBack => {
+                self.files.back();
+            }
+            FilesOverlayHit::ArchiveExtract | FilesOverlayHit::ArchiveExtractHere => {
+                if let Some(FilesOverlayKind::Archive(feed)) = self.files.overlay().current() {
+                    out.push(UiAction::FilesArchiveExtract {
+                        archive: feed.archive.clone(),
+                        indices: Vec::new(),
+                        target_dir: String::new(),
+                        keep_structure: true,
+                    });
+                }
+            }
+            FilesOverlayHit::ArchivePreviewEntry { index } => {
+                if let Some(FilesOverlayKind::Archive(feed)) = self.files.overlay().current() {
+                    if let Some(entry) = feed.entries.get(*index) {
+                        out.push(UiAction::FilesArchivePreview {
+                            archive: feed.archive.clone(),
+                            entry: entry.name.clone(),
+                        });
+                    }
+                }
+            }
+
+            // ---- Toolchain / apps ---------------------------------------------
+            FilesOverlayHit::ToolRun { op } => {
+                out.push(UiAction::FilesToolchainRun {
+                    op: *op,
+                    target: None,
+                    clone_label: None,
+                    clone_suffix: None,
+                });
+            }
+            FilesOverlayHit::ToolInstall { index } => {
+                if let Some(FilesOverlayKind::Toolchain(tools)) = self.files.overlay().current() {
+                    if let Some(tool) = tools.get(*index) {
+                        out.push(UiAction::FilesToolchainInstall {
+                            tool: tool.install_package.clone(),
+                        });
+                    }
+                }
+            }
+            FilesOverlayHit::AppOpen { index } => {
+                if let Some(FilesOverlayKind::Apps(apps)) = self.files.overlay().current() {
+                    if let Some(app) = apps.get(*index) {
+                        out.push(UiAction::FilesToolchainRun {
+                            op: ToolchainOp::InspectApp,
+                            target: Some(app.package.clone()),
+                            clone_label: None,
+                            clone_suffix: None,
+                        });
+                    }
+                }
+            }
+            FilesOverlayHit::AppExtract { index } => {
+                if let Some(FilesOverlayKind::Apps(apps)) = self.files.overlay().current() {
+                    if let Some(app) = apps.get(*index) {
+                        out.push(UiAction::FilesToolchainRun {
+                            op: ToolchainOp::ExtractApk,
+                            target: Some(app.package.clone()),
+                            clone_label: None,
+                            clone_suffix: None,
+                        });
+                    }
+                }
+            }
+
+            // ---- JADX tree -----------------------------------------------------
+            FilesOverlayHit::JadxToggle { index } => {
+                self.files.toggle_jadx_node(*index);
+            }
+            FilesOverlayHit::JadxFileOpen { index } => {
+                if let Some(FilesOverlayKind::Jadx(feed)) = self.files.overlay().current() {
+                    if let Some(node) = feed.root.get(*index) {
+                        out.push(UiAction::FilesToolchainRun {
+                            op: ToolchainOp::ViewTree,
+                            target: node.file_path.clone(),
+                            clone_label: None,
+                            clone_suffix: None,
+                        });
+                    }
+                }
+            }
+            FilesOverlayHit::JadxCopy => {
+                if let Some(FilesOverlayKind::Jadx(feed)) = self.files.overlay().current() {
+                    if let Some(file) = &feed.open_file {
+                        out.push(UiAction::CopyToClipboard(file.content.clone()));
+                    }
+                }
+            }
+
+            // ---- Task center ----------------------------------------------------
+            FilesOverlayHit::TaskPause { id } => out.push(UiAction::FilesTaskControl {
+                task_id: id.clone(),
+                op: TaskOp::Pause,
+            }),
+            FilesOverlayHit::TaskResume { id } => out.push(UiAction::FilesTaskControl {
+                task_id: id.clone(),
+                op: TaskOp::Resume,
+            }),
+            FilesOverlayHit::TaskCancel { id } => out.push(UiAction::FilesTaskControl {
+                task_id: id.clone(),
+                op: TaskOp::Cancel,
+            }),
+            FilesOverlayHit::TaskDetails { id } => out.push(UiAction::FilesTaskDetails {
+                task_id: id.clone(),
+            }),
+            FilesOverlayHit::TaskClearDone => out.push(UiAction::FilesTaskClearDone),
+
+            // ---- Conflict -------------------------------------------------------
+            FilesOverlayHit::ConflictDecision(decision) => {
+                if let Some(FilesOverlayKind::Conflict(info)) = self.files.overlay().current() {
+                    out.push(UiAction::FilesConflictResolve {
+                        conflict_id: info.id.clone(),
+                        decision: *decision,
+                        apply_to_all: info.apply_to_all,
+                    });
+                }
+            }
+            FilesOverlayHit::ConflictApplyAll => {
+                if let Some(FilesOverlayKind::Conflict(info)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    info.apply_to_all = !info.apply_to_all;
+                }
+            }
+
+            // ---- Trash ----------------------------------------------------------
+            FilesOverlayHit::TrashEntryToggle { index } => {
+                self.files.toggle_trash_entry(*index);
+            }
+            FilesOverlayHit::TrashRestore => {
+                let selected: Vec<usize> = self.files.trash_selected().iter().copied().collect();
+                self.files.clear_trash_selection();
+                out.push(UiAction::FilesTrashOp {
+                    op: TrashOp::Restore,
+                    indices: selected,
+                });
+            }
+            FilesOverlayHit::TrashPermanent => {
+                let selected: Vec<usize> = self.files.trash_selected().iter().copied().collect();
+                self.files.clear_trash_selection();
+                out.push(UiAction::FilesTrashOp {
+                    op: TrashOp::PermanentDelete,
+                    indices: selected,
+                });
+            }
+            FilesOverlayHit::TrashEmpty => out.push(UiAction::FilesTrashOp {
+                op: TrashOp::Empty,
+                indices: Vec::new(),
+            }),
+
+            // ---- Batch rename ---------------------------------------------------
+            FilesOverlayHit::RenameFocus(field) => {
+                if let Some(FilesOverlayKind::Rename(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.focus = *field;
+                }
+            }
+            FilesOverlayHit::RenameToggleRegex => {
+                if let Some(FilesOverlayKind::Rename(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.rule.regex = !state.rule.regex;
+                }
+            }
+            FilesOverlayHit::RenameCase(case) => {
+                if let Some(FilesOverlayKind::Rename(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    state.rule.case = *case;
+                }
+            }
+            FilesOverlayHit::RenameExecute => {
+                if let Some(FilesOverlayKind::Rename(state)) =
+                    self.files.overlay_mut().current_mut()
+                {
+                    out.push(UiAction::FilesRenameBatchExecute { rule: state.rule() });
+                }
+            }
+            FilesOverlayHit::RenameCancel => {
+                out.push(UiAction::FilesRenameBatchCancel);
+                self.files.back();
+            }
+
+            // ---- Channel guide ---------------------------------------------------
+            FilesOverlayHit::ChannelRetry => out.push(UiAction::FilesChannelRetry),
         }
         out
     }

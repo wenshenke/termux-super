@@ -1,0 +1,191 @@
+name: Android emulator smoke
+
+# Boots an x86_64 Android emulator, installs the debug APK that embeds the
+# native agent library, launches the app and asserts it stays alive long
+# enough to draw its first screen. Diagnostics (crash log, full logcat,
+# exit-info, screenshot) are uploaded on every run for 2 days.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'agent-rs/**'
+      - 'scripts/**'
+      - 'terminal-emulator/**'
+      - 'terminal-view/**'
+      - 'termux-shared/**'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/android-emulator-smoke.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'agent-rs/**'
+      - 'scripts/**'
+      - 'terminal-emulator/**'
+      - 'terminal-view/**'
+      - 'termux-shared/**'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/android-emulator-smoke.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  NDK_VERSION: 25.2.9519653
+  ANDROID_API: 24
+
+jobs:
+  smoke:
+    name: Emulator smoke (x86_64, API 30)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # --- Android SDK -----------------------------------------------------
+      - name: JDK 17 (for sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK components (platform, build-tools, NDK, emulator image)
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for c in \
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" \
+              "$ANDROID_HOME/tools/bin/sdkmanager" \
+              "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$c" ]; then SDKMANAGER="$c"; break; fi
+            done
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            rm -rf /tmp/cmdline-tools-unpack && mkdir -p /tmp/cmdline-tools-unpack
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unpack
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv /tmp/cmdline-tools-unpack/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platforms;android-30" \
+            "build-tools;30.0.3" \
+            "platform-tools" \
+            "emulator" \
+            "system-images;android-30;google_apis;x86_64" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: JDK 11 (for Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      # --- Rust ------------------------------------------------------------
+      - name: Rust stable toolchain and x86_64 Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache Rust registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-smoke-x86_64-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-smoke-x86_64-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # --- Build APK -------------------------------------------------------
+      - name: Build agent native library (x86_64)
+        run: bash scripts/build-agent-so.sh "x86_64"
+
+      - name: Stage bundled agent skills into APK assets
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/agent-skills
+          cp -R agent-rs/skills/. app/src/main/assets/agent-skills/
+          find app/src/main/assets/agent-skills -type f -name 'SKILL.md' | sort
+
+      - name: Assemble debug APK
+        run: scripts/build-apk.sh debug x86_64
+
+      - name: Stage and verify smoke APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist smoke-out
+          APK_SRC="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          if [ -z "$APK_SRC" ]; then
+            echo "No debug APK produced" >&2
+            exit 1
+          fi
+          cp "$APK_SRC" dist/termux-super-smoke-x86_64.apk
+          unzip -l dist/termux-super-smoke-x86_64.apk | grep -E 'lib/.*\.so|assets/agent-skills/' || true
+          unzip -l dist/termux-super-smoke-x86_64.apk | grep -q 'lib/x86_64/libtermux_agent.so'
+          unzip -l dist/termux-super-smoke-x86_64.apk | grep -q 'assets/agent-skills/'
+          ls -la dist/
+
+      # --- Emulator --------------------------------------------------------
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm || true
+
+      - name: Run emulator smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          script: bash scripts/emulator-smoke.sh dist/termux-super-smoke-x86_64.apk smoke-out
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-smoke-${{ github.run_number }}
+          path: smoke-out/
+          retention-days: 2
+          if-no-files-found: warn

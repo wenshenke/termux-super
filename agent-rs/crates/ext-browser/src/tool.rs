@@ -77,8 +77,8 @@ pub fn declaration() -> ToolDeclaration {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["open", "snapshot", "screenshot", "eval", "act", "tabs", "console", "shutdown"],
-                "description": "浏览器动作：open 打开/跳转 URL；snapshot 获取页面 DOM 快照；screenshot 截图；eval 执行 JS；act 执行批量交互动作；tabs 管理标签页；console 读取控制台日志；shutdown 关闭浏览器进程。"
+                "enum": ["open", "snapshot", "screenshot", "eval", "act", "tabs", "console", "shutdown", "back", "forward", "reload", "stop"],
+                "description": "浏览器动作：open 打开/跳转 URL；snapshot 获取页面 DOM 快照；screenshot 截图；eval 执行 JS；act 执行批量交互动作；tabs 管理标签页；console 读取控制台日志；shutdown 关闭浏览器进程；back 网页后退；forward 网页前进；reload 重新加载；stop 停止当前加载。"
             },
             "url": { "type": "string", "description": "open / navigate 目标 URL。" },
             "newTab": { "type": "boolean", "default": false, "description": "open 是否新建标签页；默认 false，复用现有标签。" },
@@ -117,8 +117,8 @@ pub fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: TOOL_NAME.to_string(),
         label: "内置浏览器".to_string(),
-        description: "操控内置 WebView 浏览器：打开页面、获取 DOM 快照、截图、执行 JavaScript、批量交互动作、管理标签页与读取控制台日志。默认后台静默运行。".to_string(),
-        prompt_snippet: Some("browser: 后台操控内置浏览器（open/snapshot/screenshot/eval/act/tabs）".to_string()),
+        description: "操控内置 WebView 浏览器：打开页面、获取 DOM 快照、截图、执行 JavaScript、批量交互动作、网页历史后退/前进/刷新/停止、管理标签页与读取控制台日志。默认后台静默运行。".to_string(),
+        prompt_snippet: Some("browser: 后台操控内置浏览器（open/snapshot/screenshot/eval/act/tabs/history）".to_string()),
         prompt_guidelines: vec![
             "browser 默认在后台静默运行，不会打断用户当前界面；需要用户查看时用 open 且 background=false。".to_string(),
             "browser：复杂页面数据优先用 `eval` 执行 JS 精确提取，交互点击优先先 `snapshot` 获取元素 ref，再用 `act` 批量完成多步动作减少来回。".to_string(),
@@ -141,7 +141,7 @@ pub async fn execute(
     let args = invocation.arguments;
     let Some(action) = args.get("action").and_then(Value::as_str) else {
         return ToolResultPayload::error(
-            "`action` 必须是字符串，可选值：open/snapshot/screenshot/eval/act/tabs/console/shutdown。",
+            "`action` 必须是字符串，可选值：open/snapshot/screenshot/eval/act/tabs/console/shutdown/back/forward/reload/stop。",
             None,
         );
     };
@@ -155,8 +155,12 @@ pub async fn execute(
         "tabs" => tabs(&*browser, &args).await,
         "console" => console_logs(&*browser, &args).await,
         "shutdown" => shutdown(&*browser).await,
+        "back" => history(&*browser, &args, HistoryAction::Back).await,
+        "forward" => history(&*browser, &args, HistoryAction::Forward).await,
+        "reload" => history(&*browser, &args, HistoryAction::Reload).await,
+        "stop" => history(&*browser, &args, HistoryAction::Stop).await,
         other => ToolResultPayload::error(
-            format!("未知的 action `{other}`，可选值：open/snapshot/screenshot/eval/act/tabs/console/shutdown。"),
+            format!("未知的 action `{other}`，可选值：open/snapshot/screenshot/eval/act/tabs/console/shutdown/back/forward/reload/stop。"),
             None,
         ),
     }
@@ -457,6 +461,51 @@ async fn console_logs(browser: &dyn BrowserBridge, args: &Value) -> ToolResultPa
 async fn shutdown(browser: &dyn BrowserBridge) -> ToolResultPayload {
     match browser.shutdown().await {
         Ok(()) => ToolResultPayload::text("浏览器进程与全部 WebView 已关闭。", None),
+        Err(err) => bridge_error(&err),
+    }
+}
+
+/// History-navigation sub-action dispatched by the `back` / `forward` /
+/// `reload` / `stop` top-level tool actions.
+enum HistoryAction {
+    Back,
+    Forward,
+    Reload,
+    Stop,
+}
+
+async fn history(
+    browser: &dyn BrowserBridge,
+    args: &Value,
+    action: HistoryAction,
+) -> ToolResultPayload {
+    let Some(tab_id) = required_str(args, "tabId") else {
+        return missing_tab();
+    };
+    let result = match action {
+        HistoryAction::Back => browser.go_back(&tab_id).await,
+        HistoryAction::Forward => browser.go_forward(&tab_id).await,
+        HistoryAction::Reload => browser.reload(&tab_id).await,
+        HistoryAction::Stop => browser.stop_loading(&tab_id).await,
+    };
+    match result {
+        Ok(hist) => {
+            let label = match action {
+                HistoryAction::Back => "网页后退",
+                HistoryAction::Forward => "网页前进",
+                HistoryAction::Reload => "重新加载页面",
+                HistoryAction::Stop => "停止当前加载",
+            };
+            let body = format!("{label}完成。当前页面：{} — {}", hist.title, hist.url);
+            let details = json!({
+                "tabId": tab_id,
+                "canGoBack": hist.can_go_back,
+                "canGoForward": hist.can_go_forward,
+                "url": hist.url,
+                "title": hist.title,
+            });
+            ToolResultPayload::text(body, Some(details))
+        }
         Err(err) => bridge_error(&err),
     }
 }

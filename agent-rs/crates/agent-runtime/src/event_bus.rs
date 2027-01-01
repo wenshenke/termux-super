@@ -13,6 +13,10 @@ use tokio::sync::broadcast;
 /// Number of buffered events for slow subscribers.
 const CAPACITY: usize = 1024;
 
+/// Number of past events retained for late subscribers (RPC `subscribe`
+/// replays every event with `seq > sinceSeq`).
+const HISTORY_CAP: usize = 1024;
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -23,6 +27,7 @@ fn now_millis() -> i64 {
 /// Shared event bus owned by the runtime.
 pub(crate) struct EventBus {
     tx: broadcast::Sender<AgentEvent>,
+    history: Mutex<Vec<AgentEvent>>,
     seq: AtomicU64,
     session_id: Mutex<String>,
     statuses: Mutex<BTreeMap<String, String>>,
@@ -35,6 +40,7 @@ impl EventBus {
         let (tx, _rx) = broadcast::channel(CAPACITY);
         Self {
             tx,
+            history: Mutex::new(Vec::new()),
             seq: AtomicU64::new(0),
             session_id: Mutex::new(session_id),
             statuses: Mutex::new(BTreeMap::new()),
@@ -45,6 +51,17 @@ impl EventBus {
     /// Subscribe to the event stream.
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.tx.subscribe()
+    }
+
+    /// Past events with `seq > since`, oldest first, for late subscriber replay.
+    pub fn history_since(&self, since: u64) -> Vec<AgentEvent> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.seq > since)
+            .cloned()
+            .collect()
     }
 
     /// Last emitted sequence number (0 when no event was emitted yet).
@@ -81,6 +98,14 @@ impl EventBus {
             timestamp: now_millis(),
             payload,
         };
+        {
+            let mut history = self.history.lock().unwrap();
+            history.push(event.clone());
+            if history.len() > HISTORY_CAP {
+                let drop = history.len() - HISTORY_CAP;
+                history.drain(..drop);
+            }
+        }
         let _ = self.tx.send(event);
     }
 

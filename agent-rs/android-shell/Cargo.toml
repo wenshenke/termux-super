@@ -15,6 +15,7 @@ session-store = { workspace = true }
 file-engine = { workspace = true }
 ui-core = { workspace = true }
 ui-pages = { workspace = true }
+tokio = { workspace = true }
 agent-runtime = { workspace = true }
 bridge-api = { workspace = true }
 serde_json = { workspace = true }

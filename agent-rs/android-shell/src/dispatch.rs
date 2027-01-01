@@ -14,6 +14,7 @@ use ui_pages::{BrowserChromeAction, HapticKind, UiAction};
 use crate::bootstrap;
 use crate::bridges::{JniBrowserBridge, JniTerminalBridge};
 use crate::files_controller;
+use crate::files_service;
 use crate::native_bridge;
 use crate::state;
 
@@ -42,9 +43,67 @@ fn dispatch_one(action: UiAction) {
         UiAction::Haptic(kind) => haptic(kind),
         UiAction::Invalidate => {}
         UiAction::CopyToClipboard(text) => copy_to_clipboard(text),
-        UiAction::OpenFilePreview(path) => {
-            files_controller::post_notice(&format!("文件预览尚未提供：{path}"))
+        UiAction::OpenFilePreview(path) => files_service::open_preview(path),
+        UiAction::FilesOpenEditor { path } => files_service::open_editor(path),
+        UiAction::FilesOpenHex { path } => files_service::open_hex(path),
+        UiAction::FilesEditorSave {
+            path,
+            target_path,
+            text,
+            encoding,
+            newline,
+        } => files_service::save_editor(path, target_path, text, encoding, newline),
+        UiAction::FilesEditorSearch { .. } => {
+            // Find / replace runs on the editor buffer owned by the page layer;
+            // the host only records the request for the log.
+            tracing::debug!(target: "android_shell", "editor search handled in page layer");
         }
+        UiAction::FilesEditorGotoLine { .. } => {
+            // Caret movement is local to the editor overlay.
+        }
+        UiAction::FilesHexSave {
+            path,
+            target_path,
+            bytes,
+        } => files_service::save_hex(path, target_path, bytes),
+        UiAction::FilesHexRequestChunk { path, offset } => {
+            files_service::request_hex_chunk(path, offset)
+        }
+        UiAction::FilesArchiveEnter { archive, entry } => {
+            files_service::archive_enter(archive, entry)
+        }
+        UiAction::FilesArchiveExtract {
+            archive,
+            indices,
+            target_dir,
+            keep_structure,
+        } => files_service::archive_extract(archive, indices, target_dir, keep_structure),
+        UiAction::FilesArchivePreview { archive, entry } => {
+            files_service::archive_preview(archive, entry)
+        }
+        UiAction::FilesToolchainRun {
+            op,
+            target,
+            clone_label,
+            clone_suffix,
+        } => files_service::toolchain_run(op, target, clone_label, clone_suffix),
+        UiAction::FilesToolchainInstall { tool } => files_service::toolchain_install(tool),
+        UiAction::FilesTaskControl { task_id, op } => files_service::task_control(task_id, op),
+        UiAction::FilesTaskDetails { task_id } => files_service::task_details(task_id),
+        UiAction::FilesTaskClearDone => files_service::task_clear_done(),
+        UiAction::FilesConflictResolve {
+            conflict_id,
+            decision,
+            apply_to_all,
+        } => files_service::conflict_resolve(conflict_id, decision, apply_to_all),
+        UiAction::FilesTrashOp { op, indices } => files_service::trash_op(op, indices),
+        UiAction::FilesRenameBatchExecute { rule } => files_service::rename_execute(rule),
+        UiAction::FilesRenameBatchCancel => files_service::rename_cancel(),
+        UiAction::FilesTransferAcrossPanes { pane, indices, op } => {
+            files_service::transfer_across_panes(pane, indices, op)
+        }
+        UiAction::InsertAgentAttachment { path } => files_service::insert_attachment(path),
+        UiAction::FilesChannelRetry => files_service::channel_reprobe(),
         UiAction::RespondUiPrompt { prompt_id, value } => {
             send_command(AgentCommand::RespondUiPrompt { prompt_id, value });
         }

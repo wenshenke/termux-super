@@ -331,6 +331,18 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean systemDark = (newConfig.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        try {
+            com.termux.app.agent.AgentNativeBridge.nativeSetSystemDarkMode(systemDark);
+        } catch (Throwable t) {
+            // Rust 库尚未加载时忽略
+        }
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
 

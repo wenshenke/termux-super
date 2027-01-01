@@ -1228,6 +1228,29 @@ impl AgentPage {
         }
     }
 
+    /// Add a file path as an attachment chip to the pending input.
+    ///
+    /// The chip label is the last path segment; duplicates are skipped.
+    pub fn add_attachment(&mut self, path: String) {
+        if self
+            .attachments
+            .iter()
+            .any(|chip| chip.path.as_deref() == Some(path.as_str()))
+        {
+            return;
+        }
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        self.attachments.push(AttachmentChip {
+            label,
+            path: Some(path),
+        });
+    }
+
+    /// Number of pending attachment chips.
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.len()
+    }
+
     /// Current clock accessor for the view.
     pub fn now_ms(&self) -> u64 {
         self.now_ms

@@ -10,8 +10,9 @@ use agent_core::tools::{ToolInvocation, ToolRegistry};
 use agent_protocol::{ExecutionMode, ToolDeclaration, ToolExposure};
 use async_trait::async_trait;
 use bridge_api::{
-    ActResult, BridgeError, BrowserAction, BrowserBridge, BrowserOpenRequest, BrowserOpenResult,
-    BrowserTabInfo, EvalResult, ScreenshotFormat, ScreenshotResult, SnapshotResult, StepResult,
+    ActResult, BridgeError, BrowserAction, BrowserBridge, BrowserHistoryResult, BrowserOpenRequest,
+    BrowserOpenResult, BrowserTabInfo, EvalResult, ScreenshotFormat, ScreenshotResult,
+    SnapshotResult, StepResult,
 };
 use extension_host::error::ExtensionResult;
 use extension_host::{Extension, ExtensionApi, ExtensionHost, ExternalConfig};
@@ -95,6 +96,30 @@ impl BrowserBridge for MockBrowser {
         self.record("tabs_close");
         self.take_fail()?;
         Ok(())
+    }
+
+    async fn go_back(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        self.record("go_back");
+        self.take_fail()?;
+        Ok(history_result(tab_id))
+    }
+
+    async fn go_forward(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        self.record("go_forward");
+        self.take_fail()?;
+        Ok(history_result(tab_id))
+    }
+
+    async fn reload(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        self.record("reload");
+        self.take_fail()?;
+        Ok(history_result(tab_id))
+    }
+
+    async fn stop_loading(&self, tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        self.record("stop_loading");
+        self.take_fail()?;
+        Ok(history_result(tab_id))
     }
 
     async fn eval_js(
@@ -190,6 +215,15 @@ impl BrowserBridge for MockBrowser {
         self.record("shutdown");
         self.take_fail()?;
         Ok(())
+    }
+}
+
+fn history_result(_tab_id: &str) -> BrowserHistoryResult {
+    BrowserHistoryResult {
+        can_go_back: true,
+        can_go_forward: false,
+        url: "https://example.com".to_string(),
+        title: "Example".to_string(),
     }
 }
 
@@ -388,6 +422,57 @@ async fn browser_actions_dispatch_to_bridge() {
     let result = tool
         .execute(
             ToolInvocation {
+                call_id: "c8b".into(),
+                name: "browser".into(),
+                arguments: json!({ "action": "back", "tabId": "b1" }),
+            },
+            &ctx,
+        )
+        .await;
+    assert!(!result.is_error, "back: {}", result.text_of());
+    let details = result.details.expect("details");
+    assert_eq!(details["canGoBack"], json!(true));
+    assert_eq!(details["canGoForward"], json!(false));
+
+    let result = tool
+        .execute(
+            ToolInvocation {
+                call_id: "c8c".into(),
+                name: "browser".into(),
+                arguments: json!({ "action": "forward", "tabId": "b1" }),
+            },
+            &ctx,
+        )
+        .await;
+    assert!(!result.is_error, "forward: {}", result.text_of());
+
+    let result = tool
+        .execute(
+            ToolInvocation {
+                call_id: "c8d".into(),
+                name: "browser".into(),
+                arguments: json!({ "action": "reload", "tabId": "b1" }),
+            },
+            &ctx,
+        )
+        .await;
+    assert!(!result.is_error, "reload: {}", result.text_of());
+
+    let result = tool
+        .execute(
+            ToolInvocation {
+                call_id: "c8e".into(),
+                name: "browser".into(),
+                arguments: json!({ "action": "stop", "tabId": "b1" }),
+            },
+            &ctx,
+        )
+        .await;
+    assert!(!result.is_error, "stop: {}", result.text_of());
+
+    let result = tool
+        .execute(
+            ToolInvocation {
                 call_id: "c9".into(),
                 name: "browser".into(),
                 arguments: json!({ "action": "console", "tabId": "b1", "limit": 20 }),
@@ -422,6 +507,10 @@ async fn browser_actions_dispatch_to_bridge() {
             "tabs_list",
             "tabs_switch",
             "tabs_close",
+            "go_back",
+            "go_forward",
+            "reload",
+            "stop_loading",
             "console_logs",
             "shutdown"
         ]
@@ -518,6 +607,10 @@ async fn invalid_arguments_return_clear_errors() {
             "tabs unknown op",
             json!({ "action": "tabs", "op": "explode" }),
         ),
+        ("back missing tabId", json!({ "action": "back" })),
+        ("forward missing tabId", json!({ "action": "forward" })),
+        ("reload missing tabId", json!({ "action": "reload" })),
+        ("stop missing tabId", json!({ "action": "stop" })),
     ];
 
     for (label, arguments) in cases {
@@ -560,6 +653,56 @@ async fn bridge_error_is_surfaced_as_error_result() {
 }
 
 #[tokio::test]
+async fn history_actions_expose_history_state_and_schema() {
+    let (registry, _host, mock) = setup().await;
+    let ctx = test_context();
+    let tool = registry.get("browser").unwrap();
+
+    let pairs = [
+        ("back", "go_back"),
+        ("forward", "go_forward"),
+        ("reload", "reload"),
+        ("stop", "stop_loading"),
+    ];
+    for (action, _expected) in pairs {
+        let result = tool
+            .execute(
+                ToolInvocation {
+                    call_id: "h".into(),
+                    name: "browser".into(),
+                    arguments: json!({ "action": action, "tabId": "b1" }),
+                },
+                &ctx,
+            )
+            .await;
+        assert!(!result.is_error, "{action}: {}", result.text_of());
+        let details = result.details.expect("details");
+        assert_eq!(details["tabId"], json!("b1"));
+        assert!(details["canGoBack"].is_boolean());
+        assert!(details["canGoForward"].is_boolean());
+        assert_eq!(details["url"], json!("https://example.com"));
+        assert_eq!(details["title"], json!("Example"));
+    }
+
+    let calls = mock.calls.lock().unwrap();
+    assert_eq!(
+        *calls,
+        vec!["go_back", "go_forward", "reload", "stop_loading"]
+    );
+
+    let decl = registry.get("browser").unwrap().declaration();
+    let enums = decl.parameters["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum in schema");
+    for action in ["back", "forward", "reload", "stop"] {
+        assert!(
+            enums.contains(&json!(action)),
+            "schema must expose `{action}`"
+        );
+    }
+}
+
+#[tokio::test]
 async fn bridge_failures_surface_on_each_action() {
     let cases = vec![
         (
@@ -579,6 +722,10 @@ async fn bridge_failures_surface_on_each_action() {
             "act",
             json!({ "action": "act", "tabId": "b1", "actions": [{ "action": "wait", "ms": 1 }] }),
         ),
+        ("back", json!({ "action": "back", "tabId": "b1" })),
+        ("forward", json!({ "action": "forward", "tabId": "b1" })),
+        ("reload", json!({ "action": "reload", "tabId": "b1" })),
+        ("stop", json!({ "action": "stop", "tabId": "b1" })),
         ("console", json!({ "action": "console", "tabId": "b1" })),
         ("shutdown", json!({ "action": "shutdown" })),
     ];

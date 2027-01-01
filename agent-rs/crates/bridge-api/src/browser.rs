@@ -75,6 +75,21 @@ pub struct BrowserTabInfo {
     pub screenshot_path: Option<String>,
 }
 
+/// Result of a history-navigation action (`go_back` / `go_forward` / `reload` /
+/// `stop_loading`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserHistoryResult {
+    /// Whether the WebView still has an entry to navigate back to.
+    pub can_go_back: bool,
+    /// Whether the WebView still has a forward entry to navigate to.
+    pub can_go_forward: bool,
+    /// Current page URL after the action.
+    pub url: String,
+    /// Current page title after the action.
+    pub title: String,
+}
+
 /// Result of executing JS in a tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +235,32 @@ pub trait BrowserBridge: Send + Sync {
     async fn tabs_switch(&self, tab_id: &str) -> Result<BrowserTabInfo, BridgeError>;
 
     async fn tabs_close(&self, tab_id: &str) -> Result<(), BridgeError>;
+
+    /// Navigate the tab's web history back one entry.
+    ///
+    /// If there is no previous entry, implementations should report that via
+    /// [`BrowserHistoryResult::can_go_back`] rather than failing.
+    async fn go_back(&self, _tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        Err(BridgeError::unsupported("browser go_back"))
+    }
+
+    /// Navigate forward in the tab's web history.
+    ///
+    /// If there is no forward entry, implementations should report that via
+    /// [`BrowserHistoryResult::can_go_forward`] rather than failing.
+    async fn go_forward(&self, _tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        Err(BridgeError::unsupported("browser go_forward"))
+    }
+
+    /// Reload the current page in the tab.
+    async fn reload(&self, _tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        Err(BridgeError::unsupported("browser reload"))
+    }
+
+    /// Stop any ongoing page load in the tab.
+    async fn stop_loading(&self, _tab_id: &str) -> Result<BrowserHistoryResult, BridgeError> {
+        Err(BridgeError::unsupported("browser stop_loading"))
+    }
 
     /// Evaluate JS in a tab. Results larger than the transport limit are
     /// spilled to `full_output_path` and `truncated` is set.

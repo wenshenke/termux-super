@@ -4,13 +4,17 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use agent_runtime::{AgentRuntime, AgentSessionHandle};
 use bridge_api::terminal::TerminalSessionInfo;
 use session_store::skills::SkillRegistry;
+use ui_core::prefs::UiPrefs;
 use ui_pages::ModelOption;
 use ui_pages::UiApp;
+
+use crate::files_shared::FilesShared;
 
 /// Resolved host directories handed over by `AgentRuntimeHolder`.
 #[derive(Clone, Debug)]
@@ -39,6 +43,8 @@ pub struct ShellState {
     pub paths: ShellPaths,
     /// Pure UI state (theme, fonts, pages, caches).
     pub app: Mutex<UiApp>,
+    /// Active UI preferences (mirrored so theme can be re-derived on system dark-mode change).
+    pub prefs: UiPrefs,
     /// Assembled kernel runtime; `None` in degraded / browser-only mode.
     pub runtime: Option<Arc<AgentRuntime>>,
     /// Clone-able session handle; `None` when no runtime is attached.
@@ -60,6 +66,8 @@ pub struct ShellState {
     pub gesture: Mutex<Gesture>,
     /// Last reported display density (dp ↔ px), refreshed on every render.
     pub density: Mutex<f32>,
+    /// File-manager shared registries (tasks, conflicts, archive stack).
+    pub files: Arc<FilesShared>,
 }
 
 /// Lightweight touch gesture state held by the UI-thread JNI entry.
@@ -74,6 +82,20 @@ pub struct Gesture {
 }
 
 static GLOBAL: OnceLock<Mutex<Option<ShellState>>> = OnceLock::new();
+
+/// Last system dark-mode flag forwarded from Java (`nativeSetSystemDarkMode`).
+static SYSTEM_DARK: AtomicBool = AtomicBool::new(true);
+
+/// Current system dark-mode flag (defaults to dark until Java reports).
+pub fn system_dark() -> bool {
+    SYSTEM_DARK.load(Ordering::Relaxed)
+}
+
+/// Update the system dark-mode flag and return the new value.
+pub fn set_system_dark(dark: bool) -> bool {
+    SYSTEM_DARK.store(dark, Ordering::Relaxed);
+    dark
+}
 
 fn global() -> &'static Mutex<Option<ShellState>> {
     GLOBAL.get_or_init(|| Mutex::new(None))

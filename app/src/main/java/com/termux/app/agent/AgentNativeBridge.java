@@ -89,6 +89,13 @@ public final class AgentNativeBridge {
     public static native void nativeSetUiAttached(boolean attached);
 
     /**
+     * 把系统暗色模式状态转发给 Rust UI 层（初始化时调用一次；配置变化时再次调用）。
+     *
+     * @param dark 当前系统是否处于深色模式
+     */
+    public static native void nativeSetSystemDarkMode(boolean dark);
+
+    /**
      * 请求 Rust 把指定页渲染进传入的 Bitmap。
      *
      * @param pageId  页 ID（见 {@link AgentPageIds}）
@@ -227,6 +234,23 @@ public final class AgentNativeBridge {
             if (tabId != null) intent.putExtra(BrowserActivity.EXTRA_TAB_ID, tabId);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
+        });
+    }
+
+    /** Rust 回调：通知 Agent 运行状态切换（true=运行中，拉起前台服务；false=结束，停止服务）。 */
+    public static void onAgentRunState(boolean running) {
+        MAIN_HANDLER.post(() -> {
+            Context context = sAppContext;
+            if (context == null) return;
+            try {
+                if (running) {
+                    AgentHostService.start(context);
+                } else {
+                    AgentHostService.stop(context);
+                }
+            } catch (Throwable t) {
+                // 前台服务不可用不打断 Agent 运行
+            }
         });
     }
 

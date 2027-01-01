@@ -19,22 +19,21 @@ use crate::state::ShellPaths;
 
 type MutexApp = std::sync::Mutex<UiApp>;
 
+/// Assembled runtime bundle handed back to the shell state.
+type RuntimeAssembly = (
+    Arc<AgentRuntime>,
+    agent_runtime::AgentSessionHandle,
+    Vec<ModelOption>,
+    bool,
+    Arc<dyn bridge_api::ShellRunner>,
+);
+
 /// Assemble the kernel runtime from the host directories.
 ///
 /// Returns the runtime, the session handle and the model options to preload.
 /// A missing / empty model configuration degrades to the fallback backend
 /// instead of aborting startup.
-pub fn assemble_runtime(
-    paths: &ShellPaths,
-) -> Result<
-    (
-        Arc<AgentRuntime>,
-        agent_runtime::AgentSessionHandle,
-        Vec<ModelOption>,
-        bool,
-    ),
-    RuntimeError,
-> {
+pub fn assemble_runtime(paths: &ShellPaths) -> Result<RuntimeAssembly, RuntimeError> {
     let agent_paths = AgentPaths::new(paths.home_dir.join(".pi-agent"));
 
     let config = ConfigStore::with_paths(agent_paths.clone()).ok();
@@ -53,10 +52,11 @@ pub fn assemble_runtime(
         None => (fallback_backend(), Vec::new(), true),
     };
 
-    let shell = Arc::new(AndroidShellRunner::new(
+    let shell: Arc<dyn bridge_api::ShellRunner> = Arc::new(AndroidShellRunner::new(
         paths.home_dir.to_string_lossy().into_owned(),
         paths.prefix_dir.to_string_lossy().into_owned(),
     ));
+    let shell_out = shell.clone();
     let terminal = Arc::new(JniTerminalBridge);
     let browser = Arc::new(JniBrowserBridge);
     let files_ui = Arc::new(JniFilesUiBridge);
@@ -85,7 +85,7 @@ pub fn assemble_runtime(
 
     let runtime = AgentRuntime::new(options)?;
     let handle = runtime.handle();
-    Ok((runtime, handle, model_options, degraded))
+    Ok((runtime, handle, model_options, degraded, shell_out))
 }
 
 fn model_options_from(
@@ -339,6 +339,23 @@ pub fn spawn_pump(handle: agent_runtime::AgentSessionHandle) {
 
 fn pump_event(event: AgentEvent) {
     let envelope = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
+    let run_state_changed: Option<bool> = match &event.payload {
+        AgentEventPayload::AgentStart => Some(true),
+        AgentEventPayload::AgentEnd { .. } => Some(false),
+        _ => None,
+    };
+    if let Some(running) = run_state_changed {
+        native_bridge::with_attached(|env| {
+            let arg = jni::sys::jboolean::from(running);
+            native_bridge::call_static_void(
+                env,
+                "com/termux/app/agent/AgentNativeBridge",
+                "onAgentRunState",
+                "(Z)V",
+                &[jni::objects::JValueOwned::Bool(arg)],
+            );
+        });
+    }
     let state = crate::state::lock();
     let Some(state) = state.as_ref() else { return };
     let actions = {

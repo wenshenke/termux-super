@@ -94,6 +94,11 @@ public final class AgentRuntimeHolder {
 
             System.loadLibrary(LIBRARY_NAME);
 
+            boolean systemDark = (context.getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            AgentNativeBridge.nativeSetSystemDarkMode(systemDark);
+
             boolean ok = AgentNativeBridge.nativeInit(filesDir, cacheDir, homeDir, prefixDir,
                 nativeLibDir, versionName, mode);
             if (!ok) {

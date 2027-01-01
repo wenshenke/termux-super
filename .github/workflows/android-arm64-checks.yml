@@ -1,0 +1,219 @@
+name: ARM64 checks
+
+# Two arm64-focused gates:
+#  1. Run the pure-Rust test suite on an ARM64 Linux runner (free public
+#     `ubuntu-24.04-arm`), covering arm64 CPU code paths and host-stub tests.
+#  2. Build the arm64-v8a native library and debug APK, then statically verify
+#     the ELF (architecture, NEEDED libraries, exported JNI symbols) and the
+#     APK packaging (libtermux_agent.so + agent-skills assets).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'agent-rs/**'
+      - 'scripts/**'
+      - '.github/workflows/android-arm64-checks.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'agent-rs/**'
+      - 'scripts/**'
+      - '.github/workflows/android-arm64-checks.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  NDK_VERSION: 25.2.9519653
+  ANDROID_API: 24
+
+jobs:
+  arm64-linux-tests:
+    name: ARM64 Linux cargo test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: cargo test (pure-Rust crates + host-stubbed android-shell)
+        working-directory: agent-rs
+        run: |
+          set -euo pipefail
+          cargo test --workspace --exclude android-shell
+          cargo test -p android-shell
+
+  arm64-so-static:
+    name: arm64-v8a .so + APK static gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: JDK 17 (for sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK components (platform, build-tools, NDK)
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for c in \
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" \
+              "$ANDROID_HOME/tools/bin/sdkmanager" \
+              "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$c" ]; then SDKMANAGER="$c"; break; fi
+            done
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            rm -rf /tmp/cmdline-tools-unpack && mkdir -p /tmp/cmdline-tools-unpack
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unpack
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv /tmp/cmdline-tools-unpack/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platforms;android-30" \
+            "build-tools;30.0.3" \
+            "platform-tools" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: JDK 11 (for Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Rust stable toolchain and arm64 Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-arm64-static-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-static-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build arm64-v8a native library
+        run: bash scripts/build-agent-so.sh "arm64-v8a"
+
+      - name: Static gates on libtermux_agent.so
+        run: |
+          set -euo pipefail
+          SO="app/src/main/jniLibs/arm64-v8a/libtermux_agent.so"
+          BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -f "$SO"
+
+          echo "== ELF header =="
+          file "$SO" || true
+          "$BIN/llvm-readelf" -h "$SO" | tee /tmp/so-header.txt
+          grep -Eq "Machine:[[:space:]]*AArch64" /tmp/so-header.txt || { echo "not an AArch64 ELF" >&2; exit 1; }
+
+          echo "== NEEDED dynamic libraries =="
+          "$BIN/llvm-readelf" -d "$SO" | tee /tmp/so-dynamic.txt
+          mapfile -t NEEDED < <(grep "NEEDED" /tmp/so-dynamic.txt | sed -E 's/.*Shared library: \[(.*)\]/\1/')
+          printf '%s\n' "${NEEDED[@]}"
+          if [ ${#NEEDED[@]} -eq 0 ]; then
+            echo "no NEEDED entries parsed" >&2
+            exit 1
+          fi
+          # Any non-platform shared library must be bundled next to the .so in the
+          # APK; in particular libc++_shared.so / libunwind.so must never be
+          # half-resolved at runtime.
+          ALLOWED_PLATFORM="libc.so libm.so libdl.so liblog.so libandroid.so libjnigraphics.so libz.so libnativewindow.so libEGL.so libGLESv2.so libOpenSLES.so libmediandk.so libcamera2ndk.so libvulkan.so libaaudio.so"
+          EXTRA_DEPS=""
+          for lib in "${NEEDED[@]}"; do
+            case " $ALLOWED_PLATFORM " in
+              *" $lib "*) ;;
+              *) EXTRA_DEPS="$EXTRA_DEPS $lib" ;;
+            esac
+          done
+          echo "EXTRA_DEPS=$EXTRA_DEPS" >> "$GITHUB_ENV"
+
+          echo "== Exported JNI symbols =="
+          "$BIN/llvm-nm" -D --defined-only "$SO" | tee /tmp/so-syms.txt | grep "Java_com_termux_app_agent_AgentNativeBridge_native" || true
+          REQUIRED="nativeInit nativeSendCommand nativeSetUiAttached nativeSetSystemDarkMode nativeRenderPage nativeTouchEvent nativeImeCommand nativeHandleKey nativeOnAppForeground nativeOnBrowserEvent nativeBrowserState nativePollBrowserUiAction nativeShutdown"
+          missing=0
+          for sym in $REQUIRED; do
+            if ! grep -q " T Java_com_termux_app_agent_AgentNativeBridge_${sym}$" /tmp/so-syms.txt; then
+              echo "MISSING exported JNI symbol: $sym" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+          echo "all required JNI symbols exported"
+
+      - name: Stage bundled agent skills into APK assets
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/agent-skills
+          cp -R agent-rs/skills/. app/src/main/assets/agent-skills/
+
+      - name: Assemble arm64-v8a debug APK
+        run: scripts/build-apk.sh debug arm64-v8a
+
+      - name: Verify APK packaging and dependency closure
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          test -n "$APK"
+          unzip -l "$APK" | grep -E 'lib/.*\.so|assets/agent-skills/' || true
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtermux_agent.so'
+          unzip -l "$APK" | grep -q 'assets/agent-skills/'
+          unzip -l "$APK" | grep -q 'assets/agent-skills/termux-basics/SKILL.md'
+          for lib in ${EXTRA_DEPS:-}; do
+            if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib"; then
+              echo "NEEDED library $lib is not packaged under lib/arm64-v8a in APK" >&2
+              exit 1
+            fi
+          done
+          echo "APK packaging verified (arm64-v8a .so, assets, dependency closure)"

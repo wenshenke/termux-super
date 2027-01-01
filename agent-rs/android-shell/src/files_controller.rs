@@ -79,7 +79,7 @@ pub fn engine_to_ui(entry: &EngineEntry) -> FileEntry {
         EngineKind::Dir => FileKind::Folder,
         EngineKind::Symlink => FileKind::Link,
         EngineKind::Other => FileKind::Other,
-        EngineKind::File => kind_from_name(&entry.name),
+        EngineKind::File => kind_for_path(&entry.name),
     };
     FileEntry {
         name: entry.name.clone(),
@@ -92,7 +92,8 @@ pub fn engine_to_ui(entry: &EngineEntry) -> FileEntry {
     }
 }
 
-fn kind_from_name(name: &str) -> FileKind {
+/// Classify a file name into the UI file kind.
+pub(crate) fn kind_for_path(name: &str) -> FileKind {
     let lower = name.to_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or_default();
     match ext {
@@ -138,6 +139,10 @@ pub fn navigate(state: &ShellState, pane: usize, path: &str) {
 }
 
 /// Compute the current absolute path of a pane.
+pub(crate) fn pane_dir(state: &ShellState, pane: usize) -> String {
+    pane_path(state, pane)
+}
+
 fn pane_path(state: &ShellState, pane: usize) -> String {
     let guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
     let segments = guard
@@ -173,7 +178,7 @@ fn operate(state: &ShellState, pane: usize, op: FilesOp, indices: &[usize]) {
                 let meta = std::fs::symlink_metadata(first);
                 match meta {
                     Ok(meta) if meta.is_dir() => navigate(state, pane, first),
-                    Ok(_) => post_notice("文件预览视图尚未提供，请通过 Agent 或终端打开"),
+                    Ok(_) => crate::files_service::open_preview(first.clone()),
                     Err(_) => post_notice("条目已不存在"),
                 }
             }
@@ -243,15 +248,28 @@ fn operate(state: &ShellState, pane: usize, op: FilesOp, indices: &[usize]) {
                 .files_invert_selection(pane);
             dispatch::notify_page(PAGE_FILES);
         }
-        FilesOp::Rename
-        | FilesOp::Compress
-        | FilesOp::Properties
-        | FilesOp::Share
-        | FilesOp::NewLink => post_notice("该操作需要后续 UI 交互，暂未提供"),
+        FilesOp::Properties => {
+            if let Some(first) = selected.first() {
+                let kind = kind_for_path(first);
+                if kind == FileKind::Apk {
+                    crate::files_service::toolchain_run(
+                        ui_pages::ToolchainOp::InspectApp,
+                        Some(first.clone()),
+                        None,
+                        None,
+                    );
+                } else {
+                    post_notice("该条目暂无可展示的属性信息");
+                }
+            }
+        }
+        FilesOp::Rename | FilesOp::Compress | FilesOp::Share | FilesOp::NewLink => {
+            post_notice("该操作需要后续 UI 交互，暂未提供")
+        }
     }
 }
 
-fn selected_paths(state: &ShellState, pane: usize, indices: &[usize]) -> Vec<String> {
+pub(crate) fn selected_paths(state: &ShellState, pane: usize, indices: &[usize]) -> Vec<String> {
     let guard = state.app.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = guard.files().pane(pane) else {
         return Vec::new();
