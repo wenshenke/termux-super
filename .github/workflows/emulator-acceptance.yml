@@ -1,0 +1,179 @@
+name: Emulator acceptance
+
+# Builds the x86_64 debug APK, boots an x86_64 API 30 emulator and runs the
+# functional acceptance script (bootstrap, four screens, terminal command,
+# browser idle, no crash markers). Diagnostics and screenshots are uploaded
+# on every run for 2 days.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'shell-ui/**'
+      - 'agent-rs/**'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'scripts/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/emulator-acceptance.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'shell-ui/**'
+      - 'agent-rs/**'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'scripts/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/emulator-acceptance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulator-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  NDK_VERSION_RUST: 25.2.9519653
+  ANDROID_API: 24
+
+jobs:
+  acceptance:
+    name: Emulator acceptance (x86_64, API 30)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: JDK 17 (for sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK components, emulator image and Rust NDK
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for c in \
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" \
+              "$ANDROID_HOME/tools/bin/sdkmanager" \
+              "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$c" ]; then SDKMANAGER="$c"; break; fi
+            done
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            rm -rf /tmp/cmdline-tools-unpack && mkdir -p /tmp/cmdline-tools-unpack
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unpack
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv /tmp/cmdline-tools-unpack/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platforms;android-30" \
+            "build-tools;30.0.3" \
+            "platform-tools" \
+            "emulator" \
+            "system-images;android-30;google_apis;x86_64" \
+            "ndk;${NDK_VERSION_RUST}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION_RUST}" >> "$GITHUB_ENV"
+
+      - name: JDK 11 (for Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Rust stable toolchain and x86_64 Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache Rust registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-acceptance-x86_64-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build agent native library (x86_64)
+        run: bash scripts/build-agent-so.sh x86_64
+
+      - name: Assemble debug APK
+        run: ./gradlew :app:assembleDebug
+
+      - name: Select x86_64 APK (fall back to universal)
+        id: apk
+        run: |
+          set -euo pipefail
+          find app/build/outputs/apk/debug -type f -name '*.apk' | sort || true
+          APK="$(find app/build/outputs/apk/debug -type f -name '*x86_64*.apk' | sort | head -n 1)"
+          if [ -z "$APK" ]; then
+            APK="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          fi
+          if [ -z "$APK" ]; then
+            echo "No debug APK produced under app/build/outputs/apk/debug" >&2
+            exit 1
+          fi
+          echo "Selected APK: $APK"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm || true
+
+      - name: Run emulator acceptance
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          script: bash scripts/emulator-acceptance.sh "${{ steps.apk.outputs.apk }}" acceptance-out
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-acceptance-${{ github.run_number }}
+          path: acceptance-out/
+          retention-days: 2
+          if-no-files-found: warn

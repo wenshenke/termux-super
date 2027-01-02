@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+#
+# pre-commit — local first line of defense (repository hygiene gate).
+#
+# Runs the staged audit from scripts/audit_repo.sh, which blocks blacklisted
+# paths/extensions (internal drafts, .env, keystores, logs, APKs, Rust build
+# artifacts, hand-committed .so), rejects staged files over the size
+# threshold, and scans staged diff lines for credential fingerprints and
+# local machine paths.
+#
+# The CI workflow (.github/workflows/audit.yml) is the second, stricter gate
+# that audits the full tracked tree and the entire history with gitleaks.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+AUDIT_SCRIPT="$REPO_ROOT/scripts/audit_repo.sh"
+
+if [ ! -x "$AUDIT_SCRIPT" ]; then
+  echo "[pre-commit] audit script missing or not executable: $AUDIT_SCRIPT" >&2
+  exit 2
+fi
+
+"$AUDIT_SCRIPT" --staged
+
+echo "[pre-commit] 本地审计通过。"

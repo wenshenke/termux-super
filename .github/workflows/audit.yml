@@ -1,0 +1,78 @@
+name: Audit
+
+# Second defense line after the local pre-commit hook: full-tree repository
+# audit, full-history secret scan and a check that banned internal file names
+# never appear in any commit.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-audit:
+    name: Repository hygiene & credentials
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run repository audit gate
+        run: bash scripts/audit_repo.sh
+
+  gitleaks:
+    name: Gitleaks full-history secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned v8.18.4)
+        env:
+          GITLEAKS_VERSION: 8.18.4
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          chmod +x /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan entire git history
+        run: gitleaks detect --source . --redact --exit-code 1 --no-banner
+
+  history-filenames:
+    name: Banned file names in history
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject internal drafts/secrets from any commit
+        run: |
+          set -euo pipefail
+          banned="$(git log --all --name-only --pretty=format: | sort -u \
+            | grep -E 'TermuxAgent-DESIGN|\.team/|\.gh_pat' || true)"
+          if [ -n "$banned" ]; then
+            echo "Banned internal file names found in commit history:" >&2
+            echo "$banned" >&2
+            exit 1
+          fi
+          echo "No banned internal file names in history."

@@ -1,0 +1,59 @@
+name: Cargo test & clippy
+
+# Rust workspace checks: formatting, clippy (warnings denied) and unit tests.
+# Runs when the agent-rs workspace or this workflow changes.
+
+on:
+  push:
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/cargo-test.yml'
+  pull_request:
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/cargo-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust tests, clippy and fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust stable toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry, git sources and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            agent-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('agent-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: cargo fmt --check
+        working-directory: agent-rs
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy (warnings denied)
+        working-directory: agent-rs
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test --workspace
+        working-directory: agent-rs
+        run: cargo test --workspace

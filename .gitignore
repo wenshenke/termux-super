@@ -37,3 +37,19 @@ local.properties
 .swp
 ehthumbs.db
 Thumbs.db
+
+# Agent Rust workspace build artifacts (native libraries are produced by CI)
+/agent-rs/target/
+/agent-rs/jniLibs/
+
+# Local build and acceptance outputs
+dist/
+smoke-out/
+out/
+
+# Internal tooling and scratch directories
+.team/
+.tmp/
+
+# Signing keystores (the bundled public debug test key app/testkey_untrusted.jks stays tracked)
+*.keystore
