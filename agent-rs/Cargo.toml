@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["android-bridge"]
+
+[profile.release]
+panic = "unwind"
