@@ -1,5 +1,7 @@
 package com.termux.shell.shell;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
@@ -116,47 +118,59 @@ public class FourScreenHost extends ViewGroup {
         if (index > 3) {
             index = 3;
         }
+        int previous = currentIndex;
         currentIndex = index;
-        applyScreenState();
 
-        if (getWidth() > 0) {
-            float target = index * getWidth();
-            if (animate) {
-                animateTo(target);
-            } else {
-                cancelAnimator();
-                scrollOffset = target;
-                invalidate();
+        if (getWidth() <= 0) {
+            applyScreenState();
+            ShellHost.onHostScreenSelected(index);
+            return;
+        }
+
+        float target = index * getWidth();
+        if (animate && previous != index) {
+            cancelAnimator();
+            // 动画期间保留来源屏可见，结算后再统一收敛可见性。
+            for (int i = 0; i < 4; i++) {
+                getChildAt(i).setVisibility((i == index || i == previous) ? VISIBLE : INVISIBLE);
             }
+            termuxSlot.setActive(index == 1);
+            updateStatusBarAppearance();
+            scrollAnimator = ValueAnimator.ofFloat(scrollOffset, target);
+            scrollAnimator.setDuration(Tokens.ANIM_SCREEN_MS);
+            scrollAnimator.setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f));
+            scrollAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator animation) {
+                    scrollOffset = (float) animation.getAnimatedValue();
+                    requestLayout();
+                }
+            });
+            scrollAnimator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    scrollAnimator = null;
+                    scrollOffset = currentIndex * getWidth();
+                    applyScreenState();
+                    requestLayout();
+                }
+            });
+            scrollAnimator.start();
+        } else {
+            cancelAnimator();
+            scrollOffset = target;
+            applyScreenState();
+            requestLayout();
         }
         ShellHost.onHostScreenSelected(index);
     }
 
-    private void animateTo(float target) {
-        cancelAnimator();
-        float start = scrollOffset;
-        if (Math.abs(target - start) < 1f) {
-            scrollOffset = target;
-            invalidate();
-            return;
-        }
-        scrollAnimator = ValueAnimator.ofFloat(start, target);
-        scrollAnimator.setDuration(Tokens.ANIM_SCREEN_MS);
-        scrollAnimator.setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f));
-        scrollAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                scrollOffset = (float) animation.getAnimatedValue();
-                invalidate();
-            }
-        });
-        scrollAnimator.start();
-    }
-
     private void cancelAnimator() {
         if (scrollAnimator != null) {
-            scrollAnimator.cancel();
+            ValueAnimator animator = scrollAnimator;
             scrollAnimator = null;
+            animator.removeAllListeners();
+            animator.cancel();
         }
     }
 
@@ -244,7 +258,7 @@ public class FourScreenHost extends ViewGroup {
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
         int width = getWidth();
         int height = getHeight();
-        if (!dragging && scrollAnimator == null) {
+        if (!dragging && scrollAnimator == null && Math.abs(scrollOffset - currentIndex * width) > 0.5f) {
             scrollOffset = currentIndex * width;
         }
         for (int i = 0; i < 4; i++) {
@@ -313,7 +327,7 @@ public class FourScreenHost extends ViewGroup {
                     if (target != currentIndex) {
                         getChildAt(target).setVisibility(VISIBLE);
                     }
-                    invalidate();
+                    requestLayout();
                 }
                 return true;
             }

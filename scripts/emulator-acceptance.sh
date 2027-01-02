@@ -70,20 +70,24 @@ logcat_has() {
   adb logcat -d 2>/dev/null | grep -qF -- "$needle"
 }
 
-# Snapshot the current logcat line count; pair with logcat_newer_than so a
-# marker emitted before an action cannot stale-pass the check afterwards.
-logcat_snapshot() {
-  adb logcat -d 2>/dev/null | wc -l | tr -d '\r\n'
+# Device-clock timestamp used as a lower bound for logcat -T so a marker
+# emitted before an action cannot stale-pass the check afterwards. Line-count
+# snapshots are unreliable because logcat -d interleaves multiple buffers.
+logcat_mark() {
+  adb shell date '+%m-%d %H:%M:%S.000' 2>/dev/null | tr -d '\r\n'
 }
 
-logcat_newer_than() {
-  local snapshot="$1" needle="$2"
-  adb logcat -d 2>/dev/null | tail -n +$((snapshot + 1)) | grep -qF -- "$needle"
+logcat_since_has() {
+  local mark="$1" needle="$2"
+  [ -n "$mark" ] || return 1
+  adb logcat -d -T "$mark" 2>/dev/null | grep -qF -- "$needle"
 }
 
 dump_ui() {
   # $1 = destination xml path on host
   local dst="$1"
+  rm -f "$dst"
+  adb shell rm -f /sdcard/acceptance-ui.xml >/dev/null 2>&1 || true
   adb shell uiautomator dump /sdcard/acceptance-ui.xml >/dev/null 2>&1 || true
   adb pull /sdcard/acceptance-ui.xml "$dst" >/dev/null 2>&1 || true
 }
@@ -241,10 +245,10 @@ swipe_prev() { adb shell input swipe "$left_x" "$center_y" "$right_x" "$center_y
 
 go_screen() {
   local expected="$1" dump="$2"
-  local snap
-  snap="$(logcat_snapshot)"
+  local mark
+  mark="$(logcat_mark)"
   swipe_next
-  if ! wait_for "logcat reports screen=$expected" 30 2 logcat_newer_than "$snap" "ShellHost: screen=$expected"; then
+  if ! wait_for "logcat reports screen=$expected" 30 2 logcat_since_has "$mark" "ShellHost: screen=$expected"; then
     fail "logcat did not report ShellHost: screen=$expected"
   fi
   if ! wait_for "UI hierarchy reports screen=$expected" 30 2 check_ui "$dump" "screen=$expected"; then
@@ -266,11 +270,11 @@ screenshot screen-4.png
 # ---------------------------------------------------------------------------
 
 # Navigate back: browser → files → termux.
-snap_back="$(logcat_snapshot)"
+mark_back="$(logcat_mark)"
 swipe_prev
-wait_for "back to files screen" 20 2 logcat_newer_than "$snap_back" "ShellHost: screen=files" || true
+wait_for "back to files screen" 20 2 logcat_since_has "$mark_back" "ShellHost: screen=files" || true
 swipe_prev
-if ! wait_for "back to termux screen" 20 2 logcat_newer_than "$snap_back" "ShellHost: screen=termux"; then
+if ! wait_for "back to termux screen" 20 2 logcat_since_has "$mark_back" "ShellHost: screen=termux"; then
   fail "could not navigate back to screen=termux for terminal check"
 fi
 
