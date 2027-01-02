@@ -70,17 +70,21 @@ logcat_has() {
   adb logcat -d 2>/dev/null | grep -qF -- "$needle"
 }
 
-# Device-clock timestamp used as a lower bound for logcat -T so a marker
-# emitted before an action cannot stale-pass the check afterwards. Line-count
-# snapshots are unreliable because logcat -d interleaves multiple buffers.
-logcat_mark() {
-  adb shell date '+%m-%d %H:%M:%S.000' 2>/dev/null | tr -d '\r\n'
+# The shell host logs "ShellHost: screen=<name>" every time the active screen
+# changes. Comparing the LAST such record against the expected screen is an
+# exact state assertion: it cannot stale-pass on an older record and does not
+# depend on logcat line offsets or clock filters.
+latest_screen_line() {
+  adb logcat -d 2>/dev/null | grep -a 'ShellHost: screen=' | tail -n 1
 }
 
-logcat_since_has() {
-  local mark="$1" needle="$2"
-  [ -n "$mark" ] || return 1
-  adb logcat -d -T "$mark" 2>/dev/null | grep -qF -- "$needle"
+screen_is() {
+  local expected="$1" line
+  line="$(latest_screen_line)"
+  case "$line" in
+    *"ShellHost: screen=$expected"*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 dump_ui() {
@@ -245,10 +249,8 @@ swipe_prev() { adb shell input swipe "$left_x" "$center_y" "$right_x" "$center_y
 
 go_screen() {
   local expected="$1" dump="$2"
-  local mark
-  mark="$(logcat_mark)"
   swipe_next
-  if ! wait_for "logcat reports screen=$expected" 30 2 logcat_since_has "$mark" "ShellHost: screen=$expected"; then
+  if ! wait_for "logcat reports screen=$expected" 30 2 screen_is "$expected"; then
     fail "logcat did not report ShellHost: screen=$expected"
   fi
   if ! wait_for "UI hierarchy reports screen=$expected" 30 2 check_ui "$dump" "screen=$expected"; then
@@ -270,11 +272,10 @@ screenshot screen-4.png
 # ---------------------------------------------------------------------------
 
 # Navigate back: browser → files → termux.
-mark_back="$(logcat_mark)"
 swipe_prev
-wait_for "back to files screen" 20 2 logcat_since_has "$mark_back" "ShellHost: screen=files" || true
+wait_for "back to files screen" 20 2 screen_is files || true
 swipe_prev
-if ! wait_for "back to termux screen" 20 2 logcat_since_has "$mark_back" "ShellHost: screen=termux"; then
+if ! wait_for "back to termux screen" 20 2 screen_is termux; then
   fail "could not navigate back to screen=termux for terminal check"
 fi
 
