@@ -42,6 +42,7 @@ android {
 
         implementation project(":terminal-view")
         implementation project(":termux-shared")
+        implementation project(":shell-ui")
     }
 
     defaultConfig {
@@ -115,6 +116,16 @@ android {
 
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    buildFeatures {
+        aidl true
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ['src/main/jniLibs', "${rootProject.projectDir}/agent-rs/jniLibs"]
+        }
     }
 
     externalNativeBuild {

@@ -15,3 +15,11 @@
 # https://issuetracker.google.com/issues/189001730
 # https://android-review.googlesource.com/c/platform/frameworks/support/+/1757630
 -keep class androidx.window.** { *; }
+
+# JNI bridge: native methods and Rust -> Java callback entry points must keep names
+-keep class com.termux.app.agent.AgentNativeBridge { *; }
+-keep class com.termux.app.agent.AgentHostBridge { *; }
+
+# Browser AIDL stub and service entry point
+-keep class com.termux.app.browser.IBrowserBridge$Stub { *; }
+-keep class com.termux.app.browser.BrowserService { *; }

@@ -37,6 +37,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
 
     <application
         android:name=".app.TermuxApplication"
@@ -118,6 +119,13 @@
             android:taskAffinity="${TERMUX_PACKAGE_NAME}.filereceiver"
             tools:targetApi="n">
         </activity>
+
+        <activity
+            android:name=".app.browser.BrowserActivity"
+            android:exported="false"
+            android:process=":browser"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode"
+            android:theme="@style/Theme.TermuxApp.DayNight.NoActionBar" />
 
         <activity-alias
             android:name=".app.api.file.FileShareReceiverActivity"
@@ -207,6 +215,15 @@
                 <action android:name="${TERMUX_PACKAGE_NAME}.RUN_COMMAND" />
             </intent-filter>
         </service>
+
+        <service
+            android:name=".app.agent.AgentHostService"
+            android:exported="false" />
+
+        <service
+            android:name=".app.browser.BrowserService"
+            android:exported="false"
+            android:process=":browser" />
 
 
         <!-- This (or rather, value 2.1 or higher) is needed to make the Samsung Galaxy S8 mark the
